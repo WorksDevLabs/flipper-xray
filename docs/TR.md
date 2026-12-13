@@ -2,6 +2,31 @@
 
 [İndir](https://github.com/WorksDevLabs/flipper-xray/releases/latest) · [English](../README.md)
 
+## 2.3.0 kararlı sürüm
+
+[Uygulama](https://github.com/WorksDevLabs/flipper-xray/releases/download/v2.3.0/xray2.fap) · [Tam paket](https://github.com/WorksDevLabs/flipper-xray/releases/download/v2.3.0/XRay-2.3.0.zip) · [Güvenlik](../SECURITY.md) · [Ultra 100](Ultra-TR.md)
+
+Yükseltmeden önce mevcut uygulamayı ve **/ext/apps_data/xray2/** klasörünün tamamını yedekle. İndirdiğin dosyayı PowerShell’de `Get-FileHash .\xray2.fap -Algorithm SHA256` ile kontrol et. Sonucu sürümün SHA256SUMS.txt kaydıyla karşılaştır. Önceki sürüme dönmek için uygulamayı kapatıp yedeklediğin FAP’ı aynı konuma kopyala.
+
+### İmza
+
+1. Ana menüde **Imza** satırında sağ ve solla S1–S4 arasından seç. Yıldız dolu yuvayı gösterir. Mevcut P1–P4 profilleri ayrı kalır.
+2. Metali uzaklaştır. OK ile referansı al. Aynı nesneyi merkezde 5 mm aralıkla tut. Kararlı sinyal geldiğinde OK’ye bas.
+3. Aralığı 10 mm’ye çıkar. Merkez ve açıyı koru. İkinci ölçüm kararlı ve yeterince düşük olunca tekrar OK’ye bas. Gösterilen iki değer ham genlik ve faz farklarının toplamıdır. Her biri çeyrek ADC birimindedir.
+4. OK kaydeder. Geri iptal eder. Karşılaştırma için **Tara** seçip aynı sırayı uygula. Benzer kayıt yoksa veya adaylar birbirine çok yakınsa **Belirsiz** görünür. Cihaz mesafeyi kendisi ölçmez. Sonuç metal cinsini belirlemez.
+
+### USB grafik
+
+qFlipper’ı kapat. **USB grafik** seçip boş zeminde kalibrasyonu tamamla. Bilgisayarda paketteki **viewer/Live.html** dosyasını Web Serial destekleyen Chrome veya Edge ile aç. **USB bağla** düğmesiyle Flipper’ı seç. Son 240 ölçüm görünür. CSV indir ile son 3.600 ölçümü saklayabilirsin. Süre bilgisayara varış zamanıdır. Başka uygulamaya geçmeden önce **Durdur** düğmesini kullan. Beş dakika tuşa basılmazsa Flipper ölçümü bitirir. Yeniden bağlanmadan önce CSV’yi kaydet.
+
+### Isı haritası ve hassasiyet
+
+Haritada tüm noktalar tamamlanınca yukarı tuşu hücre ve **Tahmin** görünümünü değiştirir. Noktalar ölçümdür. Aralarındaki tonlar tahmindir. Sol ve sağ ile gerçek kayıtları incele. Bilgisayarda **viewer/XRay.html** üzerinden tamamlanmış CSV’yi açıp **Isı haritası** seç. Yarım kalan haritalarda hücre görünümünü kullan.
+
+**Oto** ayarında Canlı, Tepe bul ve USB grafik üç kez art arda 94 veya üzeri onaylı puanda kazancı düşürür. 12 kez art arda 32 veya altında kalınca kalibrasyon sınırına kadar birer kademe artırır. Ölçek değişince MAX sıfırlanır. Karşılaştırmalı deneyler için elle x16 seç. Harita boyunca kazanç sabittir.
+
+**Ultra 100** için sıralama boş zemin, hedef, tekrar boş zemindir. Son aşamada parayı mutlaka kaldır. Kayıtları **viewer/Ultra100.html** ile incele.
+
 ## İlk tarama
 
 SD kartta **/ext/apps/Tools/xray2.fap** dosyası varsa X-Ray 2'yi doğrudan aç. İlk kurulumda sürüm sayfasından xray2.fap dosyasını indir. Uygulama kapalıyken qFlipper ile Tools dizinine kopyala. Sürüm Momentum API 87.1 ve F7 için derlendi. Önceki X-Ray uygulaması ve kayıtları ayrı tutulur.

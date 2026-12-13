@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="tr"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>X-Ray · Ultra 100</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f4;color:#17343b;font:16px/1.5 system-ui,sans-serif}
+main{max-width:990px;padding:16px;margin:2vh auto}header{background:#12333a;border-radius:18px;color:#fff;padding:clamp(15px,3.5vw,32px)}
+.top,.line,.buttons{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.top{color:#ffb274;font-weight:750;font-size:13px;letter-spacing:.14em}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,5vw,38px);letter-spacing:-.04em;margin:12px 0 2px}h2{font-size:19px}
+header p{color:#cbe3e3;font-size:15px;max-width:680px}
+button,.pick{border:1px solid #c0d5d4;background:white;color:#13494f;border-radius:10px;cursor:pointer;font-weight:650;font-size:15px;padding:10px 16px}
+.pick{position:relative;display:inline-block;background:#ffae70;color:#241708;border:0;margin:20px 0 5px}
+input[type=file]{opacity:0;position:absolute;inset:0;width:100%;height:100%;cursor:pointer}
+.pick:focus-within,button:focus-visible{outline:3px solid #23b89b}
+#fileinfo{display:block;font-size:13px;margin-top:8px;color:#e4f7f5;overflow-wrap:anywhere}
+.box,article{border:1px solid #d6e3e2;background:white;border-radius:15px;padding:18px;margin:14px 0}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:14px}
+.stats div{color:#4c676d;font-size:14px;background:#edf5f4;padding:12px;border-radius:10px}
+strong{color:#0e4745;font-size:clamp(17px,2.5vw,24px);display:block;font-variant-numeric:tabular-nums}
+#state{background:#d6f3ea;padding:5px 11px;font-weight:700;border-radius:8px}#state.warn{background:#ffe4c9}
+#why,.note,.foot{font-size:14px;color:#4c656b;margin-top:12px}canvas{width:100%;height:222px;display:block;margin-top:6px;touch-action:pan-y}
+#reading{font-size:14px;background:#f3f6f6;padding:10px;border-radius:6px;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:#00796d;cursor:pointer;margin:12px 0}#error{color:#a23c24;font-weight:600}code{overflow-wrap:anywhere}
+button[aria-pressed=true]{color:#fff;background:#00675f;border-color:#00675f}
+.buttons{justify-content:flex-start;gap:7px}#lang{background:none;color:#fff;padding:6px 10px;border-color:#52737a}
+#empty p{margin-top:8px}#empty{border:2px dashed #bed2d1}
+@media(max-width:630px){.stats{grid-template-columns:repeat(2,1fr)}main{padding:9px}.box,article{padding:12px}.line{gap:8px}.stats div{padding:10px}button{padding:8px 11px}}
+</style></head>
+<body><main>
+<header><div class="top">X-RAY • 2.2.0<button id="lang">EN</button></div>
+<h1 id="head"></h1><p id="intro"></p>
+<label class="pick"><span id="choose"></span><input type="file" id="file" accept=".csv,text/csv"></label>
+<span id="fileinfo"></span></header>
+<p role="alert" id="error"></p>
+<article id="empty"><h2 id="where"></h2><p><code>/ext/apps_data/xray2/ultra001.csv</code></p><p id="help"></p></article>
+<div id="content" hidden>
+<div class="box"><div class="line"><h2 id="result"></h2><span id="state"></span></div>
+<div class="stats"><div><span id="l0"></span><strong id="v0"></strong></div><div><span id="l1"></span><strong id="v1"></strong></div><div><span id="l2"></span><strong id="v2"></strong></div><div><span id="l3"></span><strong id="v3"></strong></div></div>
+<p id="why"></p></div>
+<div class="box"><div class="line"><h2 id="history"></h2><div class="buttons"><button id="amp"></button><button id="phase"></button></div></div>
+<canvas id="chart" width="1500" height="410"></canvas>
+<input type="range" min="0" max="299" value="149" id="pos"><div id="reading"></div>
+<p class="note" id="legend"></p></div>
+</div><p class="foot" id="privacy"></p></main>
+<script>
+const $=id=>document.getElementById(id);
+let english=false,doc=null,channel=0,filename='',failed=false;
+const tr=(a,b)=>english?b:a;
+const header='stage,index,ms,a1,p1,a2,p2,a3,p3,a4,p4,gain,step32,floor32,gate32,drift32,support,score,state';
+const states=['quiet','trace','weak','signal','motion','drift','invalid'];
+function parse(s){
+ const lines=s.replace(/^\uFEFF/,'').trim().split(/\r?\n/);
+ if(s.length>65536||lines.length!==301||lines.shift()!==header)throw Error();
+ let prev=-1,meta='';
+ const rows=lines.map((line,i)=>{
+  const c=line.split(','), end=c.slice(11).join(',');
+  if(c.length!==19 || c[0]!=='ABC'[Math.floor(i/100)]||c[1]!==String(1+i%100)||!states.includes(c[18])||(i&&end!==meta))throw Error();
+  meta=end;
+  for(let k=1;k<18;k++){
+    if(!/^\d{1,10}$/.test(c[k]))throw Error();
+    c[k]=Number(c[k]);
+  }
+  if(c[2]<=prev || c[2]>4294967295 || c.slice(3,11).some(x=>x>255) || ![2,4,8,16].includes(c[11]) || c.slice(12,16).some(x=>x>16384) || c[16]>10 || c[17]>100)throw Error();
+  prev=c[2];
+  return {t:c[2],i:c[1],band:c[0],raw:c.slice(3,11),values:[0,1].map(k=>(c[3+k]+c[5+k]+c[7+k]+c[9+k])/4),meta:c.slice(11)};
+ });
+ return rows;
+}
+function chart(){
+ if(!doc)return;
+ const el=$('chart'), w=Math.max(295,el.clientWidth||800), h=222, k=2;
+ el.width=w*k;el.height=h*k;
+ const c=el.getContext('2d');c.scale(k,k);
+ const left=43,unit=(w-left-4)/300,X=i=>left+(i+.5)*unit;
+ const values=doc.map(z=>z.values[channel]);
+ let min=Math.floor(Math.min(...values)),max=Math.ceil(Math.max(...values));if(min===max){min--;max++}
+ const Y=v=>185-139*(v-min)/(max-min);
+ c.font='12px system-ui';c.textAlign='center';
+ for(let i=0;i<3;i++){
+  let tx=left+unit*100*i;
+  c.fillStyle=i===1?'#fff1e3':'#e3f6f3';c.fillRect(tx,30,unit*100,169);
+  c.fillStyle=i===1?'#a74600':'#0c6d61';
+  c.fillText((english?['A  Clear','B  Test','C  Return']:['A  Boş','B  Hedef','C  Boş'])[i],tx+50*unit,19);
+ }
+ c.textAlign='right';c.fillStyle='#43626a';
+ for(let n=0;n<=4;n++){
+  const val=min+n*(max-min)/4,y=Y(val);c.fillText(Number(val.toFixed(2)),left-5,y+4);
+  c.strokeStyle='#d2e0df';c.beginPath();c.moveTo(left,y);c.lineTo(w-4,y);c.stroke();
+ }
+ for(let b=0;b<3;b++){
+  c.strokeStyle=b===1?'#b45411':'#00786a';c.lineWidth=1.7;c.beginPath();
+  for(let j=0;j<100;j++){let i=b*100+j;if(j)c.lineTo(X(i),Y(values[i]));else c.moveTo(X(i),Y(values[i]));}
+  c.stroke();
+ }
+ let i=Number($('pos').value),r=doc[i];
+ c.strokeStyle='#12323b';c.lineWidth=1;c.beginPath();c.moveTo(X(i),30);c.lineTo(X(i),200);c.stroke();
+ c.fillStyle='#12323b';c.beginPath();c.arc(X(i),Y(values[i]),4,0,Math.PI*2);c.fill();
+ c.textAlign='left';c.fillText('1',left,216);c.textAlign='right';c.fillText('300',w-4,216);
+ $('reading').textContent=r.band+' · '+r.i+'/100  |  '+(r.t/1000).toFixed(2)+' s  |  '+tr('Genlik ','Amplitude ')+r.values[0]+'  ·  '+tr('Faz ','Phase ')+r.values[1]+'  |  '+tr('Ham ','Raw ')+r.raw.filter((_,n)=>n%2===channel).join(' / ');
+}
+function render(){
+ document.documentElement.lang=english?'en':'tr';
+ const put=(id,a,b)=>$(id).textContent=tr(a,b);
+ put('lang','EN','TR');put('head','Ultra 100 • Ölçüm kaydı','Ultra 100 • Scan record');
+ put('intro','Boş zemin, hedef ve tekrar boş zemin. Üç aşamanın 300 ölçümünü karşılaştır.','Compare 300 readings across clear, test and return stages.');
+ put('choose','Ultra CSV aç','Open Ultra CSV');
+ $('fileinfo').textContent=filename||tr('Dosyayı bu ekrana da bırakabilirsin.','You can also drop your file here.');
+ put('where','Kayıt nerede?','Where is the recording?');
+ put('help','Son ölçümden sonra dosyayı USB ile bilgisayara kopyala. Ekranda CSV #002 yazıyorsa ultra002.csv dosyasını seç. Harita kayıtları için XRay.html kullan.','Copy the CSV via USB. For CSV #002 choose ultra002.csv. Use XRay.html for map files.');
+ put('privacy','Dosya bu tarayıcıda işlenir. Bir iz, metal türü veya derinlik bilgisi vermez.','Files stay in this browser. A trace does not identify material or depth.');
+ $('content').hidden=!doc;$('empty').hidden=!!doc;
+ $('error').textContent=failed?tr('Dosya okunamadı. Eksiksiz bir Ultra 100 CSV kaydı seç.','Cannot read this file. Choose a complete Ultra 100 CSV.'):'';if(!doc)return;
+ const [gain,step,low,gate,drift,votes,score,state]=doc[0].meta, i=states.indexOf(state);
+ put('result','Test sonucu · x'+gain,'Test result · x'+gain);
+ $('state').textContent=(english?['No signal','Trace only','Weak signal','Signal','Unstable','Drift','Invalid']:['Sinyal yok','Eşik altı iz','Zayıf sinyal','Sinyal var','Kararsız','Boş ölçümler uyuşmadı','Geçersiz'])[i];
+ $('state').className=[0,2,3].includes(i)?'':'warn';
+ const labels=english?['Score','Support','Change','Drift']:['Puan','Destek','Fark','Kayma'];
+ const nums=[[0,2,3].includes(i)?score+' / 100':'—',votes+' / 10',step,drift];
+ labels.forEach((x,j)=>{$('l'+j).textContent=x;$('v'+j).textContent=nums[j]});
+ $('why').textContent=tr('İz eşiği '+low+' • Puan eşiği '+gate+'. Fark, kayma ve eşikler 1/32 ADC birimindedir. ','Trace gate '+low+' • Score gate '+gate+'. Change, drift and gates use 1/32 ADC units. ')+(i>=4?tr('Aynı yükseklikte yeniden dene.','Repeat at the same height.'):i===1?tr('İzi doğrulamak için boş kontrolle tekrarla.','Repeat with an empty control to verify the trace.'):tr('Değişimi her iki boş ölçümle karşılaştır.','Compare the change with both clear readings.'));
+ put('history','Ham okumalar','Raw readings');put('amp','Genlik','Amplitude');put('phase','Faz','Phase');
+ $('amp').setAttribute('aria-pressed',String(!channel));$('phase').setAttribute('aria-pressed',String(!!channel));
+ $('pos').setAttribute('aria-label',tr('Örnek seç','Select reading'));
+ put('legend','Grafikte her nokta dört ADC okumasının ortalamasıdır. Bir noktaya dokun veya kaydırıcıyı kullan. Yatay eksen örnek sırasıdır.','Each point averages four ADC readings. Tap or use the slider. The horizontal axis shows the sample order.');
+ chart();
+}
+let token=0;
+async function openFile(file){
+ if(!file)return;
+ const t=++token;
+ try{
+  if(file.size>65536)throw Error();
+  const rows=parse(await file.text());
+  if(t!==token)return;
+  doc=rows;filename=file.name;failed=false;$('pos').value='149';
+ }catch{if(t!==token)return;failed=true;doc=null;filename='';}
+ render();
+}
+$('file').onchange=e=>openFile(e.target.files[0]);
+$('lang').onclick=()=>{english=!english;render()};
+$('amp').onclick=()=>{channel=0;render()};
+$('phase').onclick=()=>{channel=1;render()};
+$('pos').oninput=chart;
+$('chart').onpointerdown=e=>{
+ const w=$('chart').clientWidth;
+ $('pos').value=Math.max(0,Math.min(299,Math.floor((e.offsetX-43)*300/(w-47))));
+ chart();
+};
+window.addEventListener('resize',chart);
+window.addEventListener('dragover',e=>e.preventDefault());
+window.addEventListener('drop',e=>{e.preventDefault();openFile(e.dataTransfer.files[0])});
+render();
+</script>
+</body></html>
