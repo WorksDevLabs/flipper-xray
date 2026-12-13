@@ -1,0 +1,9 @@
+**/dist/
+**/.vscode/
+**/__pycache__/
+*.bin
+*.csv
+*.fap
+*.elf
+*.key
+.env*

@@ -1,0 +1,19 @@
+name: Field and viewer checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test signal processing, calibration records and profiles
+        run: python3 tests/test_signal.py
+      - name: Check offline viewer and malformed CSV handling
+        run: node tests/viewer.test.cjs

@@ -1,0 +1,13 @@
+App(
+    appid="xray2",
+    name="X-Ray 2",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="xray2_main",
+    requires=["gui"],
+    stack_size=6144,
+    fap_category="Tools",
+    fap_author="WorksDevLabs",
+    fap_version=(2,0),
+    fap_icon="xray.png",
+    fap_description="NFC field maps, LF pulse comparison, deep scans and object profiles",
+)
