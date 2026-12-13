@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ultra.h"
 
 typedef struct {
     uint16_t a, p; // Q2 ADC codes, four readings per field pulse
@@ -22,21 +23,37 @@ static uint8_t adc(uint8_t cmd) {
     return v;
 }
 
-static Pair sample(void) {
+static Pair sample_raw(UltraRaw *r) {
     // Pulse the field only during a measurement to limit thermal drift.
     furi_hal_nfc_poller_field_on();
     furi_delay_us(1200);
     unsigned a = 0, p = 0;
     for (int i = 0; i < 4; i++) {
-        a += adc(ST25R3916_CMD_MEASURE_AMPLITUDE);
-        p += adc(ST25R3916_CMD_MEASURE_PHASE);
+        uint8_t av = adc(ST25R3916_CMD_MEASURE_AMPLITUDE);
+        uint8_t pv = adc(ST25R3916_CMD_MEASURE_PHASE);
+        if (r) {
+            r->a[i] = av;
+            r->p[i] = pv;
+        }
+        a += av;
+        p += pv;
     }
     st25r3916_clear_reg_bits(&furi_hal_spi_bus_handle_nfc, ST25R3916_REG_OP_CONTROL,
                              ST25R3916_REG_OP_CONTROL_rx_en | ST25R3916_REG_OP_CONTROL_tx_en);
     return (Pair){a, p};
 }
-enum Page { Home, Zero, Live, Grid, Result, Help, Error, Leave, Replace };
-enum Mode { Meter, Peak, Deep, Dual, Finger, Manual, Timed, Alert, Language, Guide, NumModes };
+static Pair sample(void) { return sample_raw(NULL); }
+
+enum Page { Home, Zero, Live, Grid, Result, Help, Error, Leave, Replace, UltraView };
+typedef struct {
+    UltraResult result;
+    uint32_t ready, epoch;
+    uint8_t phase, n, warm;
+    bool error, discard, detail;
+    int id;
+} UltraUI;
+enum DeepState { DeepWait, DeepQuiet, DeepTrace, DeepWeak, DeepSignal, DeepMotion };
+enum Mode { Meter, Peak, Deep, Dual, Ultra, Finger, Manual, Timed, Signature, UsbGraph, Alert, Language, Guide, NumModes };
 typedef struct {
     int16_t a, p;
 } Vector;
@@ -46,6 +63,8 @@ typedef struct {
     uint8_t valid, lang, choice, alert, size, interval;
     uint8_t version, check;
 } Config;
+typedef struct {Vector nearer,farther;} Print;
+typedef struct {uint32_t generation;Print item[4];uint8_t valid,version,reserved,check;} PrintSet;
 
 typedef struct {
     enum Page page;
@@ -54,7 +73,8 @@ typedef struct {
     uint8_t scores[60], trace[60];
     int saved;
     bool map, active, pinpoint, alerted, dirty;
-    uint8_t choice, alert, count, cursor, last_band;
+    uint8_t choice, alert, count, cursor;
+    int8_t last_band;
     Pair window[5];
     uint8_t hits, confirmed;
     uint32_t pulse;
@@ -63,23 +83,35 @@ typedef struct {
     Vector train[3];
     bool paused, sdError;
     uint32_t deadline, nextLf;
-    uint16_t lfRef, lfNow, lfNoise;
+    uint16_t lfRef, lfNow, lfNoise, lfLimit, lfWindow[5];
+    uint8_t lfPos, lfCount, lfVotes;
+    bool lfConfirmed;
+    uint8_t deepFloor, deepHints, deepVotes;
+    enum DeepState deepState;
     Pair deepSet[25];
     uint8_t deepCount, deepPos;
     uint16_t scatter;
+    uint8_t weakRun;
+    UltraUI u;
+ PrintSet prints;
+ Print trial;
+ uint8_t stage,sigSlot,seq,highRun,lowRun;
+ bool heat;
 
 } Model;
 typedef struct {
     Model display;
+    UltraData ultra;
+    int lastCsv;
     NotificationApp *notify;
     FuriMutex *lock;
     FuriMessageQueue *q;
 } App;
 #define T(tr, en) (m->lang ? (en) : (tr))
 static const char *const names[2][NumModes] = {
-    {"Canli", "Tepe bul", "Derin olcum", "Cift frekans", "Profil", "Harita", "Oto tara", "Uyari",
+    {"Canli", "Tepe bul", "Derin olcum", "Cift frekans", "Ultra 100", "Profil", "Harita", "Oto tara", "Imza", "USB grafik", "Uyari",
      "Dil", "Kilavuz"},
-    {"Live", "Pinpoint", "Deep scan", "Dual band", "Profile", "Map", "Auto scan", "Alert",
+    {"Live", "Pinpoint", "Deep scan", "Dual band", "Ultra 100", "Profile", "Map", "Auto scan", "Print", "USB graph", "Alert",
      "Language", "Help"}};
 static const char *const alerts[2][5] = {{"Kapali", "LED", "Ses", "Titresim", "Hepsi"},
                                          {"Off", "LED", "Sound", "Vibrate", "All"}};
@@ -160,7 +192,7 @@ static void emit_signal(App *a, int mode, int band, bool edge) {
     if (band != 0)
         q[n++] = &message_red_255;
     if (mode == 2 || mode == 4)
-        q[n++] = band == 0 ? &message_note_c5 : band == 1 ? &message_note_g5 : &message_note_c6;
+        q[n++] = band < 0 ? &message_note_g4 : band == 0 ? &message_note_c5 : band == 1 ? &message_note_g5 : &message_note_c6;
     if (edge && (mode == 3 || mode == 4))
         q[n++] = &message_vibro_on;
     q[n++] = &message_delay_50;
@@ -175,12 +207,13 @@ static void feedback(App *a, Model *m, int value) {
         m->alerted = false;
         return;
     }
-    if (!m->alerted && value < 8)
+    bool weak=m->menu==Deep && m->weakRun>=2 && value<8;
+    if (!m->alerted && value < 8 && !weak)
         return;
     uint32_t now = furi_get_tick();
-    int band = value < 28 ? 0 : value < 64 ? 1 : 2;
+    int band = weak ? -1 : value < 28 ? 0 : value < 64 ? 1 : 2;
     if (!m->alerted || band != m->last_band ||
-        now - m->pulse >= furi_ms_to_ticks(730 - 5 * value)) {
+        now - m->pulse >= furi_ms_to_ticks(weak ? 1100 : 730 - 5 * value)) {
         emit_signal(a, m->alert, band, !m->alerted);
         m->pulse = now;
         m->last_band = band;
@@ -218,6 +251,7 @@ static Pair point_sample(void) {
     return filtered(burst, 5);
 }
 static void select_gain(Model *m) {
+ m->lowRun=m->highRun=0;
     m->gain = m->choice ? m->choice - 1
                         : (m->noise <= 8    ? 3
                            : m->noise <= 16 ? 2
@@ -287,33 +321,60 @@ static int index_at(Model *m, int step) {
     int y = step / m->w, x = step % m->w;
     return y * m->w + ((y & 1) ? m->w - 1 - x : x);
 }
-// Deep scan: five independent block medians, then mean and maximum residual.
+// Calibrate a second, conservative floor for persistent sub-threshold traces.
+// Adapt to clear-area drift without reducing the normal scoring threshold.
+static uint8_t deep_floor(const Pair *p, Pair base, uint8_t guard) {
+    int limit = 5;
+    for (int i = 0; i < 4; i++) {
+        int d = difference(filtered(&p[i * 5], 5), base) + 2;
+        if (d > limit) limit = d;
+    }
+    return limit > guard ? guard : limit;
+}
+static void deep_reset(Model *m) {
+    m->deepCount = m->deepPos = m->deepScore = m->deepVotes = m->deepHints = 0;
+    m->scatter = 0;
+    m->deepState = DeepWait;
+    m->weakRun = 0;
+    m->alerted = false;
+}
 static void deep_update(Model *m, Pair p) {
     m->deepSet[m->deepPos] = p;
     m->deepPos = (m->deepPos + 1) % 25;
-    if (m->deepCount < 25)
-        m->deepCount++;
-    if (m->deepCount != 25 || m->deepPos % 5)
-        return;
+    if (m->deepCount < 25) m->deepCount++;
+    if (m->deepCount != 25 || m->deepPos % 5) return;
     Pair blocks[5];
-    unsigned x = 0, y = 0;
+    for (int i = 0; i < 5; i++) blocks[i] = filtered(&m->deepSet[5 * i], 5);
+    Pair center = filtered(blocks, 5);
+    int residual = 0, hints = 0, votes = 0;
+    int da = (int)center.a - m->base.a, dp = (int)center.p - m->base.p;
     for (int i = 0; i < 5; i++) {
-        blocks[i] = filtered(&m->deepSet[5 * i], 5);
-        x += blocks[i].a;
-        y += blocks[i].p;
+        Pair b = blocks[i];
+        int err = difference(b, center);
+        if (err > residual) residual = err;
+        // Reject opposed changes even if their absolute magnitudes are similar.
+        int dot = da * ((int)b.a - m->base.a) + dp * ((int)b.p - m->base.p);
+        if (dot <= 0) continue;
+        int d = difference(b, m->base);
+        if (d > m->noise) votes++;
+        if (d > m->deepFloor) hints++;
     }
-    Pair mean = {(x + 2) / 5, (y + 2) / 5};
-    int spread = 0;
-    for (int i = 0; i < 5; i++) {
-        int d = difference(blocks[i], mean);
-        if (d > spread)
-            spread = d;
-    }
-    m->scatter = spread;
-    int net = abs((int)x - 5 * m->base.a) + abs((int)y - 5 * m->base.p) - 5 * m->noise;
-    int val = net <= 0 ? 0 : (net * (2 << m->gain) + 10) / 20;
-    m->deepScore = val > 100 ? 100 : val;
-    if (spread <= m->noise && m->deepScore > m->peak)
+    m->scatter = residual;
+    m->deepVotes = votes;
+    m->deepHints = hints;
+    m->deepScore = score(m, center);
+    int d = difference(center, m->base);
+    if (residual > m->noise) m->deepState = DeepMotion;
+    else if (votes >= 4 && m->deepScore > 0)
+        m->deepState = m->deepScore < 8 ? DeepWeak : DeepSignal;
+    else if (hints >= 4 && d > m->deepFloor && d <= m->noise)
+        m->deepState = DeepTrace;
+    else if (votes || m->deepScore) m->deepState = DeepMotion;
+    else m->deepState = DeepQuiet;
+    if (m->deepState == DeepWeak) {
+        if(m->weakRun < 2) m->weakRun++;
+    } else m->weakRun=0;
+    if ((m->deepState == DeepSignal || m->deepState == DeepWeak) && m->deepScore > m->peak)
         m->peak = m->deepScore;
 }
 static Vector delta(Pair now, Pair ref) { return (Vector){(int)now.a - ref.a, (int)now.p - ref.p}; }
@@ -362,6 +423,135 @@ static bool train_add(Model *m, Vector v) {
     m->notice = 3;
     return true;
 }
+// LF evidence uses repeated excursions of the same polarity, in microseconds.
+// A reset or bad burst breaks continuity. Never keep a stale LF confirmation.
+static void lf_clear(Model *m) {
+    m->lfCount = m->lfPos = m->lfVotes = 0;
+    m->lfNow = 0;
+    m->lfConfirmed = false;
+}
+static void lf_calibrate(Model *m, uint16_t *v, int n) {
+    lf_clear(m);
+    m->lfRef = m->lfNoise = m->lfLimit = 0;
+    if (n < 8) return;
+    int ref = median(v, n);
+    int lo = v[1], hi = v[n - 2];
+    m->lfNoise = hi - lo;
+    if (m->lfNoise > 32 || ref < 2000 || ref > 3200) return;
+    m->lfRef = ref;
+    int radius = ref - lo > hi - ref ? ref - lo : hi - ref;
+    m->lfLimit = radius < 4 ? 8 : radius + 4;
+}
+static void lf_update(Model *m, uint16_t v) {
+    if (!m->lfRef || v < 2000 || v > 3200) {
+        lf_clear(m);
+        return;
+    }
+    m->lfWindow[m->lfPos] = v;
+    m->lfPos = (m->lfPos + 1) % 5;
+    if (m->lfCount < 5) m->lfCount++;
+    uint16_t w[5];
+    int up = 0, down = 0;
+    for (int i = 0; i < m->lfCount; i++) {
+        w[i] = m->lfWindow[i];
+        int d = (int)w[i] - m->lfRef;
+        if (d >= m->lfLimit) up++;
+        if (d <= -(int)m->lfLimit) down++;
+    }
+    m->lfNow = median(w, m->lfCount);
+    m->lfVotes = up > down ? up : down;
+    // Release immediately when the newest value returns to baseline or reverses.
+    int now = (int)v - m->lfRef;
+    m->lfConfirmed = m->lfCount == 5 &&
+        ((up >= 4 && now >= m->lfLimit) || (down >= 4 && now <= -(int)m->lfLimit));
+}
+// Auto range changes only the display scale. Preserve the original reference.
+static void adapt_gain(Model *m) {
+    if (m->choice || m->count<5 || (m->menu!=Meter && m->menu!=Peak && m->menu!=UsbGraph)) return;
+    unsigned cap=m->noise<=8?3:m->noise<=16?2:m->noise<=24?1:0;
+    m->highRun=m->gain && m->confirmed>=94 ? m->highRun+1:0;
+    m->lowRun=m->gain<cap && score(m,m->raw)<=32 ? m->lowRun+1:0;
+    if(m->highRun<3 && m->lowRun<12) return;
+    m->gain+=m->highRun>=3 ? -1:1;
+    m->highRun=m->lowRun=m->peak=0;
+    memset(m->trace,0,sizeof m->trace);
+    m->confirmed=supported(m);
+}
+static uint8_t crc8(const uint8_t *p,size_t n){
+    uint8_t crc=0;
+    while(n--){
+        crc^=*p++;
+        for(int j=0;j<8;j++)crc=(crc<<1)^((crc&128)?7:0);
+    }
+    return crc;
+}
+// The bottom row is a 128-bit strip. Only the USB view draws these bytes.
+static void packet(Model *m,uint8_t *out){
+    out[0]=0x58;out[1]=0x52;out[2]=0x23;out[3]=m->seq;
+    const uint16_t data[]={m->raw.a,m->raw.p,m->base.a,m->base.p};
+    for(int i=0;i<4;i++){out[4+2*i]=data[i]&255;out[5+2*i]=data[i]>>8;}
+    out[12]=m->noise;out[13]=score(m,m->raw);
+    out[14]=m->hits|(m->gain<<3)|(!m->choice<<5);
+    out[15]=crc8(out,15);
+}
+// Coordinates run from 0 to xmax/ymax, inclusive. Interpolate only a complete map.
+static unsigned heat_value(const Model *m,int x,int y,int xmax,int ymax){
+    if(m->done!=m->w*m->h || m->w<2 || m->h<2)return 0;
+    x*=m->w-1;y*=m->h-1;
+    int i=x/xmax,j=y/ymax;
+    if(i==m->w-1)i--;
+    if(j==m->h-1)j--;
+    x-=i*xmax;y-=j*ymax;
+    const uint8_t *p=&m->scores[j*m->w+i];
+    int top=p[0]*(xmax-x)+p[1]*x;
+    int bot=p[m->w]*(xmax-x)+p[m->w+1]*x;
+    return (top*(ymax-y)+bot*y+xmax*ymax/2)/(xmax*ymax);
+}
+static int strength(Vector v){return abs(v.a)+abs(v.p);}
+static bool stable_print(const Model *m){
+    if(m->count!=5 || !m->confirmed)return false;
+    for(int i=0;i<5;i++)if(difference(m->window[i],m->raw)>m->noise)return false;
+    return true;
+}
+static bool valid_print(const PrintSet *s){
+    if(s->version!=1 || s->valid>15 || !s->generation ||
+       crc8((const uint8_t*)s,offsetof(PrintSet,check))!=s->check)return false;
+    for(int i=0;i<4;i++)if(s->valid&(1<<i)){
+        Vector a=s->item[i].nearer,b=s->item[i].farther;
+        if(abs(a.a)>1020||abs(a.p)>1020||abs(b.a)>1020||abs(b.p)>1020||
+           strength(b)<=8 || strength(a)<strength(b)+4)return false;
+    }
+    return true;
+}
+// Require a separate fit at each gap, and a clear lead over the runner-up.
+static uint8_t find_print(const PrintSet *s,Print p){
+    int best=201,next=201,id=0;
+    for(int i=0;i<4;i++)if(s->valid&(1<<i)){
+        Print r=s->item[i];
+        int a=100*distance(r.nearer,p.nearer)/(strength(r.nearer)/4+5);
+        int b=100*distance(r.farther,p.farther)/(strength(r.farther)/4+4);
+        if(a>100||b>100)continue;
+        if(a+b<best){next=best;best=a+b;id=i+1;}
+        else if(a+b<next)next=a+b;
+    }
+    return next==201 || next-best>=25?id:0;
+}
+static bool take_print(Model *m){
+    if(!stable_print(m))return false;
+    Vector v=delta(m->raw,m->base);
+    if(!m->stage){
+        m->trial.nearer=v;
+        m->cursor=m->count=m->confirmed=m->hits=0;
+        m->stage=1;
+        return true;
+    }
+    if(m->stage!=1 || strength(v)+4>strength(m->trial.nearer))return false;
+    m->trial.farther=v;
+    m->match=find_print(&m->prints,m->trial);
+    m->stage=2;
+    return true;
+}
+
 // LF shares a pin with NFC IRQ. Run only with NFC stopped and released.
 typedef struct {
     volatile uint32_t width[20];
@@ -404,21 +594,14 @@ static uint16_t lf_burst(void) {
     return v;
 }
 static void lf_reference(Model *m) {
-    uint16_t values[7];
+    uint16_t values[11];
     int n = 0;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 11; i++) {
         uint16_t v = lf_burst();
-        if (v)
-            values[n++] = v;
+        if (v) values[n++] = v;
+        furi_delay_ms(8);
     }
-    m->lfRef = n >= 5 ? median(values, n) : 0;
-    m->lfNow = 0;
-    m->lfNoise = 0;
-    if (m->lfRef) {
-        m->lfNoise = values[n - 1] - values[0];
-        if (m->lfNoise > 80)
-            m->lfRef = 0;
-    }
+    lf_calibrate(m, values, n);
     m->nextLf = 0;
 }
 // Never overwrite a previous scan, including after a restart.
@@ -509,7 +692,7 @@ static void icon(Canvas *c, int n, int x, int y) {
 }
 static void home(Canvas *c, Model *m) {
     char buf[22];
-    snprintf(buf, sizeof buf, "2.0  /  %02d", m->menu + 1);
+    snprintf(buf, sizeof buf, FAP_VERSION "  /  %02d", m->menu + 1);
     title(c, "X-RAY", m->sdError ? "SD !" : buf);
     int first = m->menu ? m->menu - 1 : 0;
     if (first > NumModes - 3)
@@ -540,11 +723,25 @@ static void home(Canvas *c, Model *m) {
             canvas_draw_circle(c, 6, y + 5, 3);
             canvas_draw_circle(c, 10, y + 5, 3);
         }
+        if (i == Ultra) {
+            canvas_draw_circle(c, 8, y + 5, 3);
+            canvas_draw_line(c, 3, y + 5, 13, y + 5);
+            canvas_draw_line(c, 8, y, 8, y + 10);
+        }
         if (i == Finger) {
             canvas_draw_rframe(c, 3, y + 1, 11, 9, 2);
             canvas_draw_box(c, 5, y + 3, 3, 5);
             canvas_draw_line(c, 9, y + 4, 12, y + 4);
             canvas_draw_line(c, 9, y + 6, 11, y + 6);
+        }
+        if(i==Signature){
+            canvas_draw_circle(c,8,y+5,4);canvas_draw_circle(c,8,y+5,2);
+            canvas_draw_line(c,8,y+5,8,y+10);
+        }
+        if(i==UsbGraph){
+            canvas_draw_frame(c,3,y+1,11,8);
+            canvas_draw_line(c,5,y+6,7,y+4);canvas_draw_line(c,7,y+4,9,y+6);
+            canvas_draw_line(c,9,y+6,11,y+3);canvas_draw_line(c,6,y+10,10,y+10);
         }
         if (i == Alert) {
             canvas_draw_box(c, 4, y + 4, 3, 4);
@@ -564,6 +761,13 @@ static void home(Canvas *c, Model *m) {
                      (m->cfg.valid & (1 << m->slot)) ? '*' : '-');
             value = buf;
         }
+        if(i==Signature){
+            value=T("Tara","Scan");
+            if(m->sigSlot){
+                snprintf(buf,sizeof buf,"S%d %c",m->sigSlot,m->prints.valid&(1<<(m->sigSlot-1))?'*':'-');
+                value=buf;
+            }
+        }
         if (i == Manual || i == Timed)
             value = sizes[m->size];
         if (i == Language)
@@ -579,7 +783,7 @@ static void home(Canvas *c, Model *m) {
     }
     canvas_draw_line(c, 125, 15, 125, 49);
     canvas_draw_box(c, 124, 15 + m->menu * 30 / (NumModes - 1), 3, 5);
-    const char *hint = m->menu == Finger                       ? T("< > Yuva", "< > Slot")
+    const char *hint = m->menu == Finger || m->menu==Signature                       ? T("< > Yuva", "< > Slot")
                        : m->menu == Manual || m->menu == Timed ? T("< > Boyut", "< > Size")
                        : m->menu == Language                   ? "< > TR / EN"
                        : m->menu == Alert                      ? T("< > Uyari", "< > Mode")
@@ -593,17 +797,29 @@ static void home(Canvas *c, Model *m) {
 static void extra_live(Canvas *c, Model *m) {
     char t[48];
     if (m->menu == Dual) {
-        title(c, T("CIFT", "DUAL"), "NFC + LF");
-        snprintf(t, sizeof t, "13.56 MHz    %d / 100", score(m, m->raw));
+        bool nf = m->confirmed > 0;
+        const char *state = !m->lfRef ? T("LF referans?", "Check LF")
+            : !m->lfCount ? T("LF yok", "No LF data")
+            : m->lfCount < 5 || m->count < 5 ? T("Bekle", "Settling")
+            : nf && m->lfConfirmed ? T("Iki kanal", "Both")
+            : nf ? T("Yalniz NFC", "NFC only")
+            : m->lfConfirmed ? T("Yalniz LF", "LF only")
+            : T("Onay yok", "No change");
+        title(c, T("CIFT", "DUAL"), state);
+        snprintf(t, sizeof t, "NFC    %d/100", score(m, m->raw));
         label(c, 2, 25, t);
-        if (m->lfNow && m->lfRef)
-            snprintf(t, sizeof t, "125 kHz      %+d us", (int)m->lfNow - m->lfRef);
-        else
-            snprintf(t, sizeof t, "125 kHz      --");
-        label(c, 2, 37, t);
-        snprintf(t, sizeof t, "REF %u us   %s %u", m->lfRef, T("Fark", "Span"), m->lfNoise);
-        label(c, 2, 48, m->lfRef ? t : T("LF kararsiz", "LF unstable"));
-        foot(c, T("OK Sifirla", "OK Recal"), T("< > Kazanc", "< > Gain"));
+        snprintf(t, sizeof t, "%d/5", m->hits);
+        label(c, 104, 25, t);
+        if (m->lfCount) {
+            int delta_us = (int)m->lfNow - m->lfRef;
+            snprintf(t, sizeof t, "LF       %s%d us", delta_us > 0 ? "+" : "", delta_us);
+            label(c, 2, 37, t);
+            snprintf(t, sizeof t, "%d/5", m->lfVotes);
+            label(c, 104, 37, t);
+        } else label(c, 2, 37, "LF       --");
+        snprintf(t, sizeof t, "REF %u   %s %u us", m->lfRef, T("Esik", "Gate"), m->lfLimit);
+        label(c, 2, 48, m->lfRef ? t : T("Bos yerde OK ile dene", "OK to recalibrate LF"));
+        foot(c, T("OK Sifirla", "OK Recal"), T("^ Derin", "^ Deep"));
     } else if (m->menu == Deep) {
         snprintf(t, sizeof t, "x%d / MAX %d", 2 << m->gain, m->peak);
         title(c, T("DERIN", "DEEP"), t);
@@ -614,18 +830,26 @@ static void extra_live(Canvas *c, Model *m) {
         else
             canvas_draw_line(c, 17, 31, 32, 31);
         canvas_set_font(c, FontSecondary);
-        snprintf(t, sizeof t, "%d / 25", m->deepCount);
+        const char *state = m->deepState == DeepSignal ? T("Sinyal var", "Signal")
+            : m->deepState == DeepWeak ? T("Zayif", "Weak")
+            : m->deepState == DeepTrace ? T("Iz / esik alti", "Below gate")
+            : m->deepState == DeepQuiet ? T("Sinyal yok", "No signal")
+            : m->deepState == DeepMotion ? T("Degisken", "Unstable")
+            : T("Sabit tut", "Hold still");
+        if (m->deepCount < 25) snprintf(t, sizeof t, "%d/25", m->deepCount);
+        else snprintf(t, sizeof t, "25/25    %d/5",
+                       m->deepState == DeepTrace ? m->deepHints : m->deepVotes);
         label(c, 55, 25, t);
-        label(c, 55, 37,
-              m->paused               ? T("Donduruldu", "Held")
-              : m->deepCount < 25     ? T("Sabit tut", "Hold still")
-              : m->scatter > m->noise ? T("Degisken", "Unstable")
-                                      : T("Kararli", "Stable"));
-        canvas_draw_frame(c, 3, 43, 122, 6);
-        if (m->deepCount)
-            canvas_draw_box(c, 4, 44, m->deepCount * 120 / 25, 4);
+        label(c, 55, 37, state);
+        for (int i = 0; i < 5; i++) {
+            int x = 3 + 25*i;
+            canvas_draw_frame(c, x, 43, 22, 6);
+            int n = m->deepCount < 25 ? (int)m->deepCount - 5*i :
+                ((m->deepState == DeepTrace ? m->deepHints : m->deepVotes) > i ? 5 : 0);
+            if (n > 0) canvas_draw_box(c, x+1, 44, n >= 5 ? 20 : 4*n, 4);
+        }
         foot(c, m->paused ? T("OK Devam", "OK Resume") : T("OK Tut", "OK Hold"),
-             T("Alt Sifirla", "Down Recal"));
+             T("^ Cift  v Ref", "^ Dual  v Ref"));
     } else {
         snprintf(t, sizeof t, "P%d  %d/3", m->slot + 1, m->training);
         title(c, T("PROFIL", "PROFILE"), t);
@@ -681,8 +905,84 @@ static void pinpoint(Canvas *c, Model *m) {
     mid(c, 89, 48, status);
     foot(c, T("OK Tepe sil", "OK Reset"), T("< > Kazanc", "< > Gain"));
 }
+// A/B slots are separate from the original settings and one-gap profiles.
+static bool print_file(Model *m,bool save){
+    const char *path[]={EXT_PATH("apps_data/xray2/sign_a.bin"),EXT_PATH("apps_data/xray2/sign_b.bin")};
+    Storage *st=furi_record_open(RECORD_STORAGE);
+    File *f=storage_file_alloc(st);
+    bool ok=false;
+    PrintSet s={0},verify;
+    if(save){
+        s=m->prints;
+        s.version=1;s.generation++;s.valid|=1<<(m->sigSlot-1);
+        s.item[m->sigSlot-1]=m->trial;
+        s.check=crc8((const uint8_t*)&s,offsetof(PrintSet,check));
+        storage_common_mkdir(st,EXT_PATH("apps_data/xray2"));
+        ok=valid_print(&s)&&storage_file_open(f,path[s.generation&1],FSAM_WRITE,FSOM_CREATE_ALWAYS)
+            &&storage_file_write(f,&s,sizeof s)==sizeof s&&storage_file_sync(f);
+        ok=storage_file_close(f)&&ok;
+        if(ok)ok=storage_file_open(f,path[s.generation&1],FSAM_READ,FSOM_OPEN_EXISTING)
+            &&storage_file_read(f,&verify,sizeof verify)==sizeof verify&&!memcmp(&verify,&s,sizeof s);
+        storage_file_close(f);
+        if(ok)m->prints=s;
+    }else{
+        for(int i=0;i<2;i++){
+            if(storage_file_open(f,path[i],FSAM_READ,FSOM_OPEN_EXISTING)&&
+                storage_file_size(f)==sizeof s&&storage_file_read(f,&s,sizeof s)==sizeof s&&
+                valid_print(&s)&&(s.generation&1)==(unsigned)i&&s.generation>m->prints.generation){
+                    m->prints=s;ok=true;
+                }
+            storage_file_close(f);
+        }
+    }
+    storage_file_free(f);furi_record_close(RECORD_STORAGE);
+    return ok;
+}
+static void print_view(Canvas *c,Model *m){
+    char t[36];
+    if(m->sigSlot)snprintf(t,sizeof t,"S%d  /  %d/2",m->sigSlot,m->stage?2:1);
+    else snprintf(t,sizeof t,T("Tara  /  %d/2","Scan  /  %d/2"),m->stage?2:1);
+    title(c,T("IMZA","PRINT"),t);
+    if(m->stage<2){
+        bool ready=stable_print(m);
+        bool closer=m->stage && ready && strength(delta(m->raw,m->base))+4>strength(m->trial.nearer);
+        canvas_set_font(c,FontPrimary);
+        mid(c,64,27,m->stage?T("Ayni hedef  10 mm","Same object  10 mm"):T("Hedefi koy  5 mm","Place object  5 mm"));
+        canvas_set_font(c,FontSecondary);
+        snprintf(t,sizeof t,T("Fark %d   /   Destek %d/5","Delta %d   /   Hits %d/5"),difference(m->raw,m->base),m->hits);
+        mid(c,64,38,t);
+        mid(c,64,49,closer?T("Araligi kontrol et","Check the gap"):ready?T("Kararli","Stable"):T("Sabit sinyal bekle","Wait for steady signal"));
+        foot(c,ready&&!closer?T("OK Olc","OK Take"):T("Bekle","Wait"),T("Geri Iptal","Back Cancel"));
+        return;
+    }
+    snprintf(t,sizeof t,"5 mm  %d    10 mm  %d",strength(m->trial.nearer),strength(m->trial.farther));
+    mid(c,64,25,t);
+    canvas_set_font(c,FontPrimary);
+    if(m->sigSlot)snprintf(t,sizeof t,"S%d  %s",m->sigSlot,m->stage==3?T("Kaydedildi","Saved"):m->notice?T("SD hatasi","SD error"):
+       m->prints.valid&(1<<(m->sigSlot-1))?T("Uzerine yaz?","Overwrite?"):T("Kaydet?","Save?"));
+    else if(m->match)snprintf(t,sizeof t,T("Benzer   S%d","Similar   S%d"),m->match);
+    else snprintf(t,sizeof t,"%s",m->prints.valid?T("Belirsiz","Uncertain"):T("Kayit yok","No prints"));
+    mid(c,64,41,t);
+    bool ask=m->stage==2&&m->sigSlot;
+    foot(c,ask?T("OK Kaydet","OK Save"):"OK Menu",ask?T("Geri Iptal","Back Cancel"):T("Geri Menu","Back Menu"));
+}
+static void heat_view(Canvas *c,Model *m,int j){
+    static const uint8_t d[]={0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5};
+    for(int y=0;y<=30;y++)for(int x=0;x<=72;x++){
+        unsigned v=heat_value(m,x,y,72,30);
+        if(v*16>100U*d[(y%4)*4+x%4])canvas_draw_dot(c,4+x,17+y);
+    }
+    for(int i=0;i<m->done;i++){
+        int x=4+(i%m->w)*72/(m->w-1),y=17+(i/m->w)*30/(m->h-1);
+        canvas_set_color(c,ColorWhite);canvas_draw_disc(c,x,y,i==j?3:1);
+        canvas_set_color(c,ColorBlack);canvas_draw_dot(c,x,y);
+        if(i==j)canvas_draw_circle(c,x,y,2);
+    }
+}
+
 static void live(Canvas *c, Model *m) {
     char t[36];
+    if(m->menu==Signature){print_view(c,m);return;}
     if (m->menu == Dual || m->menu == Finger || m->menu == Deep) {
         extra_live(c, m);
         return;
@@ -692,7 +992,7 @@ static void live(Canvas *c, Model *m) {
         return;
     }
     snprintf(t, sizeof t, "%s%d  /  MAX %d", m->choice ? "x" : "A", 2 << m->gain, m->peak);
-    title(c, T("CANLI", "LIVE"), t);
+    title(c, m->menu==UsbGraph?"USB":T("CANLI", "LIVE"), t);
     canvas_set_font(c, FontBigNumbers);
 
     snprintf(t, sizeof t, "%d", score(m, m->raw));
@@ -705,7 +1005,13 @@ static void live(Canvas *c, Model *m) {
         int y = 45 - (m->trace[i] * 25 / 100);
         canvas_draw_line(c, 63 + i, 45, 63 + i, y);
     }
-    foot(c, T("OK Sifirla", "OK Recal"), T("^ Tepe  < > x", "^ Peak   < > x"));
+    if(m->menu==UsbGraph){
+        label(c,1,60,"Live.html");canvas_draw_str_aligned(c,127,60,AlignRight,AlignBottom,T("< > Kazanc","< > Gain"));
+        if(m->count==5){
+            uint8_t out[16];packet(m,out);
+            for(int x=0;x<128;x++)if(out[x/8]&(1<<(x%8)))canvas_draw_dot(c,x,63);
+        }
+    }else foot(c, T("OK Sifirla", "OK Recal"), T("^ Tepe  < > x", "^ Peak   < > x"));
 }
 static void grid(Canvas *c, Model *m) {
     char t[32];
@@ -713,12 +1019,13 @@ static void grid(Canvas *c, Model *m) {
     int j = index_at(m, m->pos);
     snprintf(t, sizeof t, "%d / %d", m->done, m->w * m->h);
     title(c,
-          end                ? T("SONUC", "RESULT")
+          m->heat ? T("TAHMIN","ESTIMATE") : end ? T("SONUC", "RESULT")
           : m->menu == Timed ? T("OTO", "AUTO")
                              : T("HARITA", "MAP"),
           t);
     int d = 36 / m->h, pitch = 80 / m->w;
-    for (int k = 0; k < m->w * m->h; k++) {
+    if(end && m->heat)heat_view(c,m,j);
+    else for (int k = 0; k < m->w * m->h; k++) {
         int i = index_at(m, k);
         int x = 1 + (i % m->w) * pitch, y = 15 + (i / m->w) * d;
         if (k >= m->done)
@@ -766,13 +1073,119 @@ static void grid(Canvas *c, Model *m) {
     label(c, 85, 48, t);
     if (end)
         foot(c, m->saved > 0 ? T("OK Menu", "OK Menu") : T("OK Kaydet", "OK Save"),
-             T("< > Incele", "< > Review"));
+             m->done!=m->w*m->h?T("< > Incele", "< > Review"):m->heat?T("^ Hucre  < >","^ Cells  < >"):T("^ Isi  < >","^ Heat  < >"));
     else
         foot(c,
              m->menu == Timed ? (m->paused ? T("OK Devam", "OK Resume") : T("OK Dur", "OK Pause"))
                               : T("OK Olc", "OK Add"),
              m->done ? T("Sol Geri al", "Left Undo") : T("A1 Basla", "A1 Start"));
 }
+static const char *ultra_text(Model *m) {
+    switch (m->u.result.state) {
+    case UQuiet:
+        return T("Sinyal yok", "No signal");
+    case UTrace:
+        return T("Iz / esik alti", "Trace only");
+    case UWeak:
+        return T("Zayif sinyal", "Weak signal");
+    case UHit:
+        return T("Sinyal var", "Signal");
+    case UMotion:
+        return T("Kararsiz", "Unstable");
+    case UDrift:
+        return T("Bos uyusmadi", "Drift");
+    default:
+        return T("Olcum hatasi", "Read error");
+    }
+}
+static void ultra_view(Canvas *c, Model *m) {
+    UltraUI *u = &m->u;
+    UltraResult *r = &u->result;
+    char s[40];
+    const char *phase = u->phase == 0   ? T("1/3 BOS", "1/3 CLEAR")
+                        : u->phase == 1 ? T("2/3 HEDEF", "2/3 TEST")
+                                        : T("3/3 BOS", "3/3 CLEAR");
+    if (u->discard) {
+        title(c, "ULTRA 100", T("CIKIS", "EXIT"));
+        mid(c, 64, 28, T("Kayit tamamlanmadi", "Not saved yet"));
+        mid(c, 64, 43, T("Veri silinsin mi?", "Discard readings?"));
+        foot(c, T("OK Sil", "OK Discard"), T("Geri Iptal", "Back Cancel"));
+    } else if (m->active) {
+        title(c, "ULTRA 100", phase);
+        if (u->warm)
+            snprintf(s, sizeof s, "%s %u/50", T("Hazirlik", "Settling"), 50u-u->warm);
+        else
+            snprintf(s, sizeof s, "%d / 100", u->n);
+        mid(c, 64, 26, s);
+        canvas_draw_frame(c, 4, 30, 120, 8);
+        if (u->n)
+            canvas_draw_box(c, 5, 31, u->n * 118 / 100, 6);
+        mid(c, 64, 49, T("Hareket ettirme", "Hold still"));
+        foot(c, T("Geri Iptal", "Back Cancel"), gain_name(m));
+    } else if (u->error) {
+        title(c, "ULTRA 100", T("HATA", "ERROR"));
+        mid(c, 64, 29, T("NFC baslamadi", "NFC unavailable"));
+        mid(c, 64, 43, T("Ayni adimi tekrarla", "Retry this step"));
+        foot(c, T("OK Tekrar", "OK Retry"), T("Geri Cik", "Back Exit"));
+    } else if (u->phase < 3) {
+        title(c, "ULTRA 100", phase);
+        if (!u->phase) {
+            mid(c, 64, 25, T("Metalsiz yerde tut", "Hold over clear area"));
+            mid(c, 64, 37, T("Bos > Hedef > Bos", "Clear > Test > Clear"));
+            snprintf(s, sizeof s, "3 x 100    < %s >", gain_name(m));
+            mid(c, 64, 48, s);
+        } else if (u->phase == 1) {
+            mid(c, 64, 25, T("Hedefi yerlestir", "Place target"));
+            mid(c, 64, 37, T("Mesafeyi sabit tut", "Keep same gap"));
+            mid(c, 64, 48, T("Ilk 100 tamam", "100 captured"));
+        } else {
+            snprintf(s, sizeof s, "%s   %d/10", ultra_text(m), r->votes);
+            mid(c, 64, 25, s);
+            canvas_set_font(c, FontPrimary);
+            mid(c, 64, 39, T("Hedefi kaldir", "Remove target"));
+            canvas_set_font(c, FontSecondary);
+            mid(c, 64, 49, T("Ayni yerde tekrar olc", "Same spot, no target"));
+        }
+        foot(c, T("OK Olc", "OK Read"),
+             u->phase ? T("Geri Cik", "Back Exit") : T("< > Kazanc", "< > Gain"));
+    } else {
+        if (u->id > 0)
+            snprintf(s, sizeof s, "CSV #%03d", u->id);
+        else
+            snprintf(s, sizeof s, "SD !");
+        title(c, "ULTRA 100", s);
+        if (u->detail) {
+            snprintf(s, sizeof s, "%s %u   %s %u", T("Fark", "Step"), r->step, T("Iz", "Low"),
+                     r->floor);
+            label(c, 2, 25, s);
+            snprintf(s, sizeof s, "%s %u  %s %u", T("Esik", "Gate"), r->gate, T("Kayma", "Drift"),
+                     r->drift);
+            label(c, 2, 37, s);
+            snprintf(s, sizeof s, "%s 1/32 ADC   x%d", T("Birim", "Unit"), 2 << m->gain);
+            label(c, 2, 48, s);
+        } else {
+            canvas_set_font(c, FontBigNumbers);
+            snprintf(s, sizeof s, "%d", r->score);
+            if (r->state == UMotion || r->state == UDrift || r->state == UInvalid ||
+                r->state == UTrace)
+                canvas_draw_line(c, 15, 30, 33, 30);
+            else
+                mid(c, 24, 37, s);
+            canvas_set_font(c, FontSecondary);
+            label(c, 52, 25, ultra_text(m));
+            snprintf(s, sizeof s, "%d/10   x%d", r->votes, 2 << m->gain);
+            label(c, 52, 37, s);
+            for (int i = 0; i < 10; i++) {
+                canvas_draw_frame(c, 4 + 12 * i, 43, 10, 6);
+                if (i < r->votes)
+                    canvas_draw_box(c, 5 + 12 * i, 44, 8, 4);
+            }
+        }
+        foot(c, u->id > 0 ? T("OK Yeni", "OK New") : T("OK Kaydet", "OK Save"),
+             u->detail ? T("< > Sonuc", "< > Result") : T("< > Detay", "< > Info"));
+    }
+}
+
 static void draw(Canvas *c, void *ctx) {
     App *a = ctx;
     furi_mutex_acquire(a->lock, FuriWaitForever);
@@ -781,6 +1194,9 @@ static void draw(Canvas *c, void *ctx) {
     Model *m = &copy;
     canvas_clear(c);
     switch (m->page) {
+    case UltraView:
+        ultra_view(c,m);
+        break;
     case Home:
         home(c, m);
         break;
@@ -796,7 +1212,7 @@ static void draw(Canvas *c, void *ctx) {
         snprintf(ref, sizeof ref, "%s %s",
                  m->map              ? sizes[m->size]
                  : m->menu == Dual   ? "HF/LF"
-                 : m->menu == Finger ? "P"
+                 : m->menu==Signature?T("Imza","Print"):m->menu==UsbGraph?"USB":m->menu == Finger ? "P"
                  : m->menu == Deep   ? T("Derin", "Deep")
                  : m->pinpoint       ? T("Tepe", "Peak")
                                      : T("Canli", "Live"),
@@ -843,10 +1259,16 @@ static void draw(Canvas *c, void *ctx) {
              {"Up graph / peak.", "Down recalibrates.", "OK clears peak."}},
             {{"4/5 ile tepe onayi.", "Puan alan farkidir.", "Derinlik gostermez."},
              {"4/5 confirms a peak.", "Score is field change.", "No depth estimate."}},
-            {{"Derin olcum 25 okuma.", "Sabit tut. OK dondurur.", "Degiskense tekrar et."},
-             {"Deep uses 25 samples.", "Hold still. OK freezes.", "Retry if unstable."}},
-            {{"Cift frekans sirali.", "LF sure farki, us.", "Puana dahil degil."},
-             {"Sequential dual band.", "LF pulse change in us.", "Separate from score."}},
+            {{"Derin: 5 x 5 okuma.", "Iz: esik alti, tekrarla.", "Yukari ile Cift."},
+             {"Deep: 5 x 5 samples.", "Below gate? Repeat.", "Up opens Dual."}},
+            {{"Iki kanal: NFC + LF", "LF esigi 4/5 asildi.", "Metal turu vermez."},
+             {"Both: NFC and LF.", "LF over gate 4/5.", "No material ID."}},
+            {{"Ultra: 3 x 100 olcum.", "Bos > hedef > bos.", "Her adimda OK."},
+             {"Ultra: 3 x 100 scans.", "Clear > test > clear.", "OK for each step."}},
+            {{"Iz: puan esigi alti.", "8/10 destek aranir.", "Bos uyusmadi: tekrarla."},
+             {"Trace below gate.", "8/10 blocks needed.", "Drift? Repeat."}},
+            {{"Ultra CSV otomatik.", "Sol/sag: ayrintilar.", "SD hata: OK tekrar."},
+             {"Ultra auto-saves CSV.", "Left/right: details.", "SD error: OK retry."}},
             {{"Profil icin yuva sec.", "Ayni hedefe 3 kez OK.", "* dolu profil demek."},
              {"Select profile slot.", "OK 3 times on object.", "* means saved."}},
             {{"Eslesme deneysel.", "Ayni araligi koru.", "Metal turu belirlemez."},
@@ -858,9 +1280,18 @@ static void draw(Canvas *c, void *ctx) {
             {{"Uyari: sol / sag sec.", "OK ile dene.", "Dil: OK TR / EN."},
              {"Alerts: left / right.", "OK previews.", "Language: OK TR / EN."}},
             {{"Harita SD'ye kaydolur.", "apps_data/xray2", "map001.csv ..."},
-             {"Maps saved to SD.", "apps_data/xray2", "map001.csv ..."}}};
+             {"Maps saved to SD.", "apps_data/xray2", "map001.csv ..."}},
+            {{"Imza: S1-S4 kaydet.","5 ve 10 mm'de OK.","Tara ile karsilastir."},
+             {"Print: save S1-S4.","OK at 5 and 10 mm.","Scan to compare."}},
+            {{"Harita bitince yukari.","Isi aralari tahmin.","Noktalar gercek."},
+             {"Up after full map.","Heat is interpolated.","Dots are real."}},
+            {{"USB grafik: Live.html","PC'de baglan.","Geri ile kapat."},
+             {"USB graph: Live.html","Connect on PC.","Back to stop."}},
+            {{"Oto: Canli, Tepe, USB.","Kazanc degisince","tepe sifirlanir."},
+             {"Auto: Live, Peak, USB.","Scale changes reset","the peak."}}};
+        _Static_assert(sizeof pages/sizeof pages[0]==18,"Help count");
         char t[16];
-        snprintf(t, sizeof t, "%u / 11", m->help + 1);
+        snprintf(t, sizeof t, "%u / %u", m->help + 1, (unsigned)(sizeof pages / sizeof pages[0]));
         title(c, T("KILAVUZ", "GUIDE"), t);
         for (int i = 0; i < 3; i++)
             mid(c, 64, 25 + 11 * i, pages[m->help][m->lang][i]);
@@ -881,7 +1312,7 @@ static void show(App *a, ViewPort *v, Model *m) {
     view_port_update(v);
 }
 static bool calibrate(App *a, ViewPort *v, Model *m) {
-    if (m->menu == Dual) {
+    if (m->menu == Dual || m->menu == Deep) {
         m->progress = 1;
         show(a, v, m);
         lf_reference(m);
@@ -910,15 +1341,17 @@ static bool calibrate(App *a, ViewPort *v, Model *m) {
         if (d > m->noise)
             m->noise = d;
     }
+    m->heat=false;m->stage=0;m->raw=m->base;
     m->done = m->pos = m->saved = 0;
     m->cursor = m->count = 0;
     select_gain(m);
     memset(m->trace, 0, sizeof m->trace);
     m->w = widths[m->size];
     m->h = heights[m->size];
-    m->scatter = 0;
+    m->deepFloor = deep_floor(samples, m->base, m->noise);
+    deep_reset(m);
     m->paused = false;
-    m->notice = m->training = m->match = m->deepPos = m->deepCount = m->deepScore = 0;
+    m->notice = m->training = m->match = 0;
     m->deadline = furi_get_tick() + furi_ms_to_ticks(seconds[m->interval] * 1000);
     m->page = m->map ? Grid : Live;
     return true;
@@ -974,14 +1407,15 @@ static void profile_action(Model *m) {
     m->cursor = m->count = m->hits = m->confirmed = m->match = 0;
 }
 static void read_step(App *a, Model *m) {
-    if (m->menu == Dual && (!m->nextLf || (int32_t)(furi_get_tick() - m->nextLf) >= 0)) {
+    if (m->menu == Dual && m->lfRef &&
+        (!m->nextLf || (int32_t)(furi_get_tick() - m->nextLf) >= 0)) {
         stop(m);
-        m->lfNow = lf_burst();
+        lf_update(m, lf_burst());
         if (!start(m)) {
             m->page = Error;
             return;
         }
-        m->nextLf = furi_get_tick() + furi_ms_to_ticks(350);
+        m->nextLf = furi_get_tick() + furi_ms_to_ticks(230);
     }
     Pair fresh = sample();
     m->window[m->cursor] = fresh;
@@ -990,9 +1424,11 @@ static void read_step(App *a, Model *m) {
         m->count++;
     m->raw = filtered(m->window, m->count);
     m->confirmed = supported(m);
+    adapt_gain(m);m->seq++;
+    if(m->menu==Signature)return;
     if (m->menu == Deep) {
         deep_update(m, fresh);
-        feedback(a, m, m->deepCount == 25 && m->scatter <= m->noise ? m->deepScore : 0);
+        feedback(a, m, m->deepState == DeepSignal || m->weakRun>=2 ? m->deepScore : 0);
         return;
     }
     if (m->menu == Finger)
@@ -1006,6 +1442,155 @@ static void read_step(App *a, Model *m) {
             m->peak = m->confirmed;
     }
 }
+static int ultra_save(App *a, Model *m) {
+    static const char *const status[] = {"quiet",  "trace", "weak",   "signal",
+                                         "motion", "drift", "invalid"};
+    static const char header[] = "stage,index,ms,a1,p1,a2,p2,a3,p3,a4,p4,gain,step32,floor32,"
+                                 "gate32,drift32,support,score,state\n";
+    Storage *st = furi_record_open(RECORD_STORAGE);
+    storage_common_mkdir(st, EXT_PATH("apps_data/xray2"));
+    File *f = storage_file_alloc(st);
+    char path[64];
+    int id = -1;
+    for (int k = a->lastCsv + 1; k <= 999; k++) {
+        snprintf(path, sizeof path, EXT_PATH("apps_data/xray2/ultra%03d.csv"), k);
+        if (storage_file_open(f, path, FSAM_WRITE, FSOM_CREATE_NEW)) {
+            id = k;
+            break;
+        }
+        FS_Error e = storage_file_get_error(f);
+        storage_file_close(f);
+        if (e != FSE_EXIST)
+            break;
+    }
+    if (id > 0) {
+        char buffer[1120];
+        const UltraResult *r = &m->u.result;
+        bool ok = storage_file_write(f, header, sizeof(header) - 1) == sizeof(header) - 1;
+        for (int step = 0; ok && step < 3; step++) {
+            for (int b = 0; ok && b < 100; b += 10) {
+                size_t used = 0;
+                for (int j = b; j < b + 10; j++) {
+                    const UltraRaw *v = &a->ultra.pulse[step][j];
+                    int n =
+                        snprintf(buffer + used, sizeof buffer - used,
+                                 "%c,%d,%lu,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%u,%u,%u,%u,%u,%s\n",
+                                 'A' + step, j + 1, (unsigned long)v->ms, v->a[0], v->p[0], v->a[1],
+                                 v->p[1], v->a[2], v->p[2], v->a[3], v->p[3], 2 << m->gain, r->step,
+                                 r->floor, r->gate, r->drift, r->votes, r->score, status[r->state]);
+                    if (n <= 0 || (size_t)n >= sizeof buffer - used) {
+                        ok = false;
+                        break;
+                    }
+                    used += n;
+                }
+                if (ok)
+                    ok = storage_file_write(f, buffer, used) == used;
+            }
+        }
+        if (ok)
+            ok = storage_file_sync(f);
+        ok = storage_file_close(f) && ok;
+        if (!ok) {
+            storage_common_remove(st, path);
+            id = -1;
+        } else
+            a->lastCsv = id;
+    }
+    storage_file_free(f);
+    furi_record_close(RECORD_STORAGE);
+    return id;
+}
+
+static void ultra_key(App *a, Model *m, InputKey key) {
+    UltraUI *u = &m->u;
+    if (u->discard) {
+        if (key == InputKeyOk)
+            m->page = Home;
+        if (key == InputKeyBack)
+            u->discard = false;
+        return;
+    }
+    if (m->active) {
+        if (key == InputKeyBack) {
+            stop(m);
+            u->n = 0;
+        }
+        return;
+    }
+    if (key == InputKeyBack) {
+        if (u->phase && u->id <= 0)
+            u->discard = true;
+        else
+            m->page = Home;
+        return;
+    }
+    if (key == InputKeyLeft || key == InputKeyRight) {
+        if (!u->phase) {
+            m->choice = (m->choice + (key == InputKeyLeft ? 4 : 1)) % 5;
+            m->dirty = true;
+        } else if (u->phase == 3)
+            u->detail = !u->detail;
+        return;
+    }
+    if (key != InputKeyOk)
+        return;
+    if (u->phase == 3) {
+        if (u->id <= 0)
+            u->id = ultra_save(a, m);
+        else
+            *u = (UltraUI){0};
+        return;
+    }
+    u->error = !start(m);
+    if (u->error)
+        return;
+    u->n = 0;
+    u->warm = 50;
+    if (!u->phase)
+        u->epoch = furi_get_tick();
+    u->ready = furi_get_tick() + furi_ms_to_ticks(480);
+}
+
+static void ultra_step(App *a, Model *m) {
+    UltraUI *u = &m->u;
+    if ((int32_t)(furi_get_tick() - u->ready) < 0)
+        return;
+    // Let each NFC restart settle at the measurement cadence. Do not count
+    // these field pulses in the 100 readings or in the exported data.
+    if (u->warm) {
+        (void)sample();
+        u->warm--;
+        u->ready = furi_get_tick() + furi_ms_to_ticks(32);
+        return;
+    }
+    UltraData *d = &a->ultra;
+    UltraRaw *r = &d->pulse[u->phase][u->n];
+    r->ms = (uint32_t)(((uint64_t)(furi_get_tick() - u->epoch) * 1000) /
+                       furi_kernel_get_tick_frequency());
+    sample_raw(r);
+    u->ready = furi_get_tick() + furi_ms_to_ticks(32);
+    if (++u->n < 100)
+        return;
+    stop(m);
+    ultra_analyze(d->pulse[u->phase], &d->stats[u->phase]);
+    u->phase++;
+    u->n = 0;
+    if (u->phase == 1) {
+        unsigned noise = d->stats[0].spread;
+        m->gain = m->choice ? m->choice - 1 : (noise <= 32 ? 3 : noise <= 48 ? 2 : 1);
+    } else {
+        u->result = ultra_compare(&d->stats[0], &d->stats[1], u->phase == 3 ? &d->stats[2] : NULL,
+                                  2 << m->gain);
+        if (u->phase == 3) {
+            u->id = ultra_save(a, m);
+            if (u->result.level)
+                emit_signal(a, m->alert, (int)u->result.level - 2, true);
+        }
+    }
+    furi_message_queue_reset(a->q);
+}
+
 int32_t xray2_main(void *ctx) {
     UNUSED(ctx);
     App *a = calloc(1, sizeof(App));
@@ -1013,15 +1598,19 @@ int32_t xray2_main(void *ctx) {
     a->lock = furi_mutex_alloc(FuriMutexTypeNormal);
     Model m = {.size = 1, .interval = 1, .alert = 4, .choice = 4};
     settings(&m, false);
+    print_file(&m,false);
     a->notify = furi_record_open(RECORD_NOTIFICATION);
     ViewPort *v = view_port_alloc();
     view_port_draw_callback_set(v, draw, a);
     view_port_input_callback_set(v, input, a);
     Gui *g = furi_record_open(RECORD_GUI);
     gui_add_view_port(g, v, GuiLayerFullscreen);
+    // The firmware counts backlight locks. Take exactly one for the whole app.
+    notification_message_block(a->notify, &sequence_display_backlight_enforce_on);
     bool running = true;
     uint32_t last = furi_get_tick();
     while (running) {
+        if(m.page==UltraView && m.active)ultra_step(a,&m);
         if ((m.page == Grid || m.page == Live) && !m.paused)
             read_step(a, &m);
         if (m.page == Grid && m.menu == Timed && !m.paused &&
@@ -1036,7 +1625,7 @@ int32_t xray2_main(void *ctx) {
         show(a, v, &m);
         InputKey k;
         if (furi_message_queue_get(a->q, &k,
-                                   m.active ? (m.menu == Deep ? 48 : 78) : FuriWaitForever) !=
+                                   m.active ? (m.page==UltraView ? furi_ms_to_ticks(32) : m.menu == Deep ? 48 : 78) : FuriWaitForever) !=
             FuriStatusOk) {
             if (furi_get_tick() - last > furi_ms_to_ticks(300000)) {
                 stop(&m);
@@ -1051,6 +1640,10 @@ int32_t xray2_main(void *ctx) {
             continue;
         }
         last = furi_get_tick();
+        if (m.page == UltraView) {
+            ultra_key(a,&m,k);
+            continue;
+        }
         if (k == InputKeyBack) {
             if (m.page == Home)
                 running = false;
@@ -1070,6 +1663,7 @@ int32_t xray2_main(void *ctx) {
         }
         int dir = k == InputKeyRight ? 1 : k == InputKeyLeft ? -1 : 0;
         switch (m.page) {
+        case UltraView: break;
         case Home:
             if (k == InputKeyDown)
                 m.menu = (m.menu + 1) % NumModes;
@@ -1079,6 +1673,7 @@ int32_t xray2_main(void *ctx) {
                 m.size = (m.size + 4 + dir) % 4;
                 m.dirty = true;
             }
+            if(dir&&m.menu==Signature)m.sigSlot=(m.sigSlot+dir+5)%5;
             if (dir && m.menu == Finger)
                 m.slot = (m.slot + 4 + dir) % 4;
             if (dir && m.menu == Alert) {
@@ -1098,11 +1693,14 @@ int32_t xray2_main(void *ctx) {
                 m.map = m.menu == Manual || m.menu == Timed;
                 m.pinpoint = m.menu == Peak;
                 m.help = 0;
-                m.page = m.menu == Guide ? Help : Zero;
+                if (m.menu == Ultra) {
+                    m.u=(UltraUI){0};
+                    m.page=UltraView;
+                } else m.page = m.menu == Guide ? Help : Zero;
             }
             break;
         case Help:
-            m.help = (m.help + 11 + dir + (k == InputKeyOk)) % 11;
+            m.help = (m.help + 18 + dir + (k == InputKeyOk)) % 18;
             break;
         case Replace:
             if (k == InputKeyOk) {
@@ -1138,6 +1736,17 @@ int32_t xray2_main(void *ctx) {
             }
             break;
         case Live:
+            if(m.menu==Signature){
+                if(k==InputKeyDown && m.stage<2){stop(&m);m.page=Zero;}
+                if(k==InputKeyOk){
+                    if(m.stage<2){
+                        if(take_print(&m)&&m.stage==2){stop(&m);m.paused=true;}
+                    }else if(m.stage==2 && m.sigSlot){
+                        if(print_file(&m,true))m.stage=3;else m.notice=1;
+                    }else m.page=Home;
+                }
+                break;
+            }
             if (k == InputKeyDown) {
                 stop(&m);
                 m.page = Zero;
@@ -1161,7 +1770,18 @@ int32_t xray2_main(void *ctx) {
                 m.dirty = true;
                 select_gain(&m);
                 m.paused = false;
-                m.deepCount = m.deepPos = m.deepScore = 0;
+                deep_reset(&m);
+                lf_clear(&m);
+                m.nextLf = 0;
+            }
+            if (k == InputKeyUp && (m.menu == Deep || m.menu == Dual)) {
+                m.menu = m.menu == Deep ? Dual : Deep;
+                m.paused = false;
+                select_gain(&m);
+                deep_reset(&m);
+                lf_clear(&m);
+                m.nextLf = 0;
+                break;
             }
             if (k == InputKeyUp && (m.menu == Meter || m.menu == Peak))
                 m.pinpoint = !m.pinpoint;
@@ -1169,7 +1789,7 @@ int32_t xray2_main(void *ctx) {
                 if (m.menu == Deep) {
                     m.paused = !m.paused;
                     if (!m.paused)
-                        m.deepCount = m.deepPos = m.deepScore = 0;
+                        deep_reset(&m);
                 } else if (m.pinpoint)
                     select_gain(&m);
                 else {
@@ -1195,6 +1815,7 @@ int32_t xray2_main(void *ctx) {
             }
             break;
         case Result:
+            if(k==InputKeyUp && m.done==m.w*m.h)m.heat=!m.heat;
             m.pos = (m.pos + dir + m.done) % m.done;
             if (k == InputKeyOk) {
                 if (m.saved < 0)
@@ -1208,6 +1829,7 @@ int32_t xray2_main(void *ctx) {
     stop(&m);
     if (m.dirty)
         settings(&m, true);
+    notification_message_block(a->notify, &sequence_display_backlight_enforce_auto);
     furi_record_close(RECORD_NOTIFICATION);
     view_port_enabled_set(v, false);
     gui_remove_view_port(g, v);

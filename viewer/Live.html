@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="tr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>X-Ray 2.3 · USB</title>
+<style>
+:root{color-scheme:dark;--line:#324048;--muted:#b5c6c8;--orange:#ffae62;--mint:#63e0c7}
+body{max-width:960px;margin:4vh auto;padding:0 5%;color:#f6f8fa;background:#101619;font:16px/1.5 system-ui}
+header,section,nav,article{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header,footer{padding:18px 0;border-bottom:1px solid var(--line)}strong{letter-spacing:2px;color:var(--orange)}small,p,footer{color:var(--muted)}
+button,select{padding:11px 16px;border-radius:9px;background:#1b262a;border:1px solid var(--line);font:600 15px system-ui;color:inherit;cursor:pointer}
+#start{background:var(--orange);color:#261709}button:disabled{opacity:.45;cursor:default}
+h1{font-size:clamp(26px,5vw,42px);letter-spacing:-1px;margin:16px 0}
+article{padding:16px;border:1px solid var(--line);border-radius:12px;background:#152024;margin:16px 0}
+article div{flex:1;min-width:92px}b{display:block;font:600 clamp(24px,5vw,38px)/1.3 ui-monospace,monospace}#v0,#status{color:var(--mint)}
+canvas{display:block;width:100%;height:auto;margin:16px 0;background:#141e22;border-radius:12px}
+footer{font-size:14px;border-top:1px solid var(--line);border-bottom:0;margin:20px 0}
+</style>
+<header><strong>X-RAY 2.3 &nbsp; / &nbsp; USB</strong><button id="lang">English</button></header>
+<section><h1 id="title"></h1><nav><button id="start"></button><button id="stop" disabled></button></nav></section>
+<p id="help"></p><div role="status" id="status"></div>
+<article>
+<div><small id="l0"></small><b id="v0">—</b></div>
+<div><small id="l1"></small><b id="v1">—</b></div>
+<div><small id="l2"></small><b id="v2">—</b></div>
+<div><small id="l3"></small><b id="v3">—</b></div>
+<div><small id="l4"></small><b id="v4">—</b></div>
+</article>
+<section><select id="channel" aria-label="Grafik / Plot"><option></option><option></option><option></option></select><small id="info"></small></section>
+<canvas width="960" height="300" id="plot"></canvas>
+<section><small id="note"></small><button disabled id="export">CSV</button></section>
+<footer id="privacy"></footer>
+<script>
+'use strict';
+function crc(a){
+ let v=0;
+ for(const byte of a){
+   v^=byte;
+   for(let j=0;j<8;j++)v=((v<<1)^((v&128)?7:0))&255;
+ }
+ return v;
+}
+function decode(frame){
+ if(!frame||frame.length!==1024)return null;
+ const b=new Uint8Array(16);
+ for(let i=0;i<128;i++)b[i>>3]|=(frame[896+i]>>7)<<(i&7);
+ if(b[0]!==88||b[1]!==82||b[2]!==35||crc(b.subarray(0,15))!==b[15])return null;
+ const word=i=>b[i]+256*b[i+1];
+ const a=word(4),p=word(6),ra=word(8),rp=word(10),n=b[12],score=b[13],h=b[14]&7,g=2<<((b[14]>>3)&3);
+ if(Math.max(a,p,ra,rp)>1020||n<8||n>48||score>100||h>5||b[14]>63)return null;
+ const raw=(Math.abs(a-ra)+Math.abs(p-rp)-n)*g/4;
+ if(score!==Math.min(100,Math.max(0,Math.round(raw))))return null;
+ return {seq:b[3],score,a:a/4,p:p/4,ra:ra/4,rp:rp/4,noise:n/4,h,g,auto:(b[14]>>5)&1};
+}
+// Read only length-delimited GUI frames. No text, screen images or identifiers are retained.
+function field(bytes,id){
+ let i=0;
+ function num(){
+   let v=0;
+   for(let j=0;j<5&&i<bytes.length;j++){
+     const b=bytes[i++];v+=(b&127)*2**(7*j);if(b<128)return v;
+   }
+   throw Error();
+ }
+ while(i<bytes.length){
+   const t=num();
+   if(t%8===0){num();continue;}
+   if(t%8!==2)throw Error();
+   const n=num();
+   if(n>bytes.length-i)throw Error();
+   if(t===id*8+2)return bytes.subarray(i,i+n);
+   i+=n;
+ }
+}
+function stream(accept){
+ let pending=new Uint8Array(0);
+ return chunk=>{
+   if(chunk.length>65536)throw Error();
+   let b=new Uint8Array(pending.length+chunk.length);b.set(pending);b.set(chunk,pending.length);
+   let i=0;
+   while(i<b.length){
+     const count=b[i]<128?1:2;
+     if(i+count>b.length)break;
+     const size=count===1?b[i]:(b[i]&127)+128*b[i+1];
+     if(!size||size>2048)throw Error();
+     if(i+count+size>b.length)break;
+     i+=count;
+     const gui=field(b.subarray(i,i+size),22);i+=size;
+     if(gui)accept(decode(field(gui,1)));
+   }
+   pending=b.slice(i);
+ };
+}
+const el=id=>document.getElementById(id),T=(tr,eng)=>en?eng:tr;
+let en=false,historyRows=[],active=null,state='idle';
+function labels(){
+ document.documentElement.lang=T('tr','en');
+ for(const [id,tr,eng] of [
+ ['lang','English','Türkçe'],['title','Canlı ölçüm','Live readings'],['start','USB bağla','Connect USB'],['stop','Durdur','Stop'],
+ ['help','qFlipper’ı kapat. X-Ray → USB grafik menüsünde boş zeminde OK ile başlat. Grafik açılınca buradan Flipper’ı seç.','Close qFlipper. Open USB graph in X-Ray, press OK over a clear spot and wait for the plot. Then select your Flipper here.'],
+ ['l0','Puan','Score'],['l1','Genlik','Amplitude'],['l2','Faz','Phase'],['l3','Destek','Hits'],['l4','Kazanç','Gain'],
+ ['note','Son 240 ölçüm çizilir. CSV son 3.600 ölçümü içerir.','Plot shows the last 240 readings. CSV includes up to 3,600.'],
+ ['export','CSV indir','Save CSV'],
+ ['privacy','Oturum sırasında Flipper ekran akışı okunur. Yalnızca X-Ray ölçüm değerleri geçici bellekte tutulur. Ağ bağlantısı kurulmaz. Çıkmadan önce Durdur’a bas. Yeni oturum eski veriyi temizler.','Reads the Flipper screen stream while connected. Only X-Ray readings are kept in memory. No network requests. Stop before leaving. A new session clears previous data.']
+ ])el(id).textContent=T(tr,eng);
+ [T('Puan','Score'),T('Genlik − referans','Amplitude − reference'),T('Faz − referans','Phase − reference')].forEach((s,i)=>el('channel').options[i].textContent=s);
+ statusText();draw();
+}
+function statusText(){
+ const messages={
+  idle:['Bağlantı bekleniyor','Ready to connect'],busy:['USB grafik ekranı bekleniyor…','Waiting for the USB graph screen…'],
+  run:['Ölçüm sürüyor','Receiving readings'],done:['Durduruldu','Stopped'],lost:['Akış kesildi. USB grafik ekranını ve kabloyu kontrol et.','Stream ended. Check the USB graph screen and cable.'],
+  fail:['Bağlantı kurulamadı. qFlipper’ı kapatıp tekrar dene.','Connection failed. Close qFlipper and retry.'],
+  unavailable:['Web Serial kullanılamıyor. Dosyayı güncel Chrome veya Edge ile aç.','Web Serial unavailable. Open the file in current Chrome or Edge.']
+ };
+ el('status').textContent=T(...messages[state]);
+ el('start').disabled=!!active||!navigator.serial;el('stop').disabled=!active?.reader;
+}
+function draw(){
+ const c=el('plot').getContext('2d'),i=el('channel').selectedIndex;
+ const points=historyRows.slice(-240),last=points.at(-1);
+ const value=r=>i===0?r.score:i===1?r.a-r.ra:r.p-r.rp;
+ let max=i?Math.max(1,...points.map(r=>Math.abs(value(r)))):100,min=i?-max:0;
+ const y=v=>263-240*(v-min)/(max-min);
+ c.clearRect(0,0,960,300);c.font='17px monospace';c.fillStyle='#b5c6c8';c.lineWidth=1;
+ for(let j=0;j<5;j++){
+   const v=min+(max-min)*j/4;
+   c.strokeStyle=j===2&&i?'#71898d':'#324048';c.beginPath();c.moveTo(86,y(v));c.lineTo(934,y(v));c.stroke();
+   c.fillText(String(Math.round(v*100)/100),10,y(v)+5);
+ }
+ c.strokeStyle=i?'#ffae62':'#63e0c7';c.lineWidth=3;c.beginPath();
+ points.forEach((r,k)=>{
+   const x=934-(points.length-k-1)*3.53;
+   if(!k||r.seq!==((points[k-1].seq+1)&255)||(!i&&r.g!==points[k-1].g))c.moveTo(x,y(value(r)));
+   c.lineTo(x+0.6,y(value(r)));
+ });c.stroke();
+ c.fillText(T('Örnek','Sample')+'   '+Math.max(0,historyRows.length-239)+' – '+historyRows.length,86,289);
+ el('info').textContent=last?'REF  '+last.ra+' / '+last.rp+'   ·   '+T('Eşik ','Gate ')+last.noise:'';
+ const values=last?[last.score,last.a,last.p,last.h+'/5',(last.auto?'A':'×')+last.g]:Array(5).fill('—');
+ values.forEach((v,k)=>el('v'+k).textContent=String(v));
+ el('export').disabled=!last;
+}
+const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function stop(reason){
+ if(!active)return;
+ active.reason=reason;
+ active.reader?.cancel().catch(()=>{});
+}
+async function connect(){
+ if(active||!navigator.serial)return;
+ const a=active={};state='busy';statusText();
+ let timer,rpc=false,started=false;
+ try{
+  a.port=await navigator.serial.requestPort({filters:[{usbVendorId:1155,usbProductId:22336}]});
+  await a.port.open({baudRate:230400});
+  a.writer=a.port.writable.getWriter();a.reader=a.port.readable.getReader();statusText();
+  const lastStart=performance.now();let last=lastStart,prev=-1,echo='';
+  timer=setInterval(()=>{if(performance.now()-last>3500)stop('lost');},300);
+  const feed=stream(row=>{
+    if(!row){if(started)stop('lost');return;}
+    if(a.reason||row.seq===prev)return;
+    if(!started){historyRows=[];state='run';statusText();started=true;}
+    prev=row.seq;last=performance.now();
+    historyRows.push({ms:Math.round(last-lastStart),...row});
+    if(historyRows.length>3600)historyRows.shift();
+    draw();
+  });
+  const enc=new TextEncoder();
+  await a.writer.write(enc.encode('\r'));await wait(250);
+  if(a.reason)return;
+  await a.writer.write(enc.encode('start_rpc_session\r'));
+  while(!a.reason){
+    const {value,done}=await a.reader.read();
+    if(done)break;
+    if(!rpc){
+      echo=(echo+new TextDecoder().decode(value)).slice(-1024);
+      if(!echo.includes('start_rpc_session\r\n'))continue;
+      rpc=true;
+      await a.writer.write(Uint8Array.of(5,8,1,162,1,0));
+    }else feed(value);
+  }
+  state=a.reason||'lost';
+ }catch(error){state=a.reason||(error.name==='NotFoundError'?'idle':started?'lost':'fail');}
+ finally{
+  clearInterval(timer);
+  state=a.reason||state;
+  if(rpc)try{await a.writer.write(Uint8Array.of(5,8,2,170,1,0));}catch{}
+  try{await a.reader?.cancel();}catch{}
+  a.reader?.releaseLock();a.writer?.releaseLock();
+  try{await a.port?.close();}catch{}
+  active=null;statusText();
+ }
+}
+el('export').onclick=()=>{
+ if(!historyRows.length)return;
+ const csv=['ms,seq,score,amplitude,phase,ref_amplitude,ref_phase,noise,hits,gain,auto',...historyRows.map(r=>[r.ms,r.seq,r.score,r.a,r.p,r.ra,r.rp,r.noise,r.h,r.g,r.auto].join(','))].join('\r\n');
+ const a=document.createElement('a');a.download='XRay-USB.csv';
+ a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.click();
+ setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+};
+el('start').onclick=connect;el('stop').onclick=()=>stop('done');
+el('channel').onchange=draw;el('lang').onclick=()=>{en=!en;labels();};
+window.addEventListener('pagehide',()=>stop('done'));
+if(!navigator.serial)state='unavailable';
+labels();
+</script></html>

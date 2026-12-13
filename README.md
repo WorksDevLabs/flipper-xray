@@ -1,4 +1,4 @@
-# X-Ray 2 for Flipper Zero
+# X-Ray 2.3.0 for Flipper Zero
 
 **Map changes in the near field with the hardware already inside your Flipper.** Run a live sweep, compare a fixed point against a reference, or walk a grid and export up to 60 measured positions. No add-on or PC connection is required for scanning.
 
@@ -7,6 +7,21 @@
 | Live tools | Deep scan | Dual band |
 | --- | --- | --- |
 | ![Menu](docs/menu-en.png) | ![25-reading stationary measurement](docs/deep.png) | ![Independent LF and NFC readings](docs/dual.png) |
+
+## Stable release 2.3.0
+
+[**Flipper app**](https://github.com/WorksDevLabs/flipper-xray/releases/download/v2.3.0/xray2.fap) · [**Complete package**](https://github.com/WorksDevLabs/flipper-xray/releases/download/v2.3.0/XRay-2.3.0.zip) · [**Checksums**](https://github.com/WorksDevLabs/flipper-xray/releases/download/v2.3.0/SHA256SUMS.txt) · [Security](SECURITY.md)
+
+| New control | How to use it |
+| --- | --- |
+| **Print** | Choose S1–S4 with Left/Right. Calibrate on a clear spot. Take one steady reading at 5 mm, then one at 10 mm at the same center and angle. Confirm with OK or cancel with Back. Choose Scan to compare against all four signatures. A weak, unstable or indistinguishable pair can remain unmatched. These are user-set gaps. |
+| **USB graph** | Download [Live.html](https://github.com/WorksDevLabs/flipper-xray/releases/download/v2.3.0/Live.html) and open it locally in Chrome or Edge with Web Serial. Close qFlipper. Calibrate in USB graph, wait for the plot, connect in the page and select the Flipper. Switch between score and amplitude/phase changes. Stop before leaving. Export before reconnecting. |
+| **Heat map** | Finish any grid and press Up to toggle between cells and an estimate. Left/Right select a real sample. Download [XRay.html](https://github.com/WorksDevLabs/flipper-xray/releases/download/v2.3.0/XRay.html) for the color view. Only measured points are saved. |
+| **Auto range** | Choose Auto using Left/Right. Live, Pinpoint and USB graph reduce scale after three confirmed scores ≥94. Twelve scores ≤32 restore a step, up to the calibrated limit. A scale change resets MAX. Select ×16 for fixed comparisons. |
+
+**Ultra 100** performs three 100-pulse runs. Start over a clear surface, add the target and remove it before the third run. [Protocol](docs/Ultra-EN.md) · [Ultra100.html](https://github.com/WorksDevLabs/flipper-xray/releases/download/v2.3.0/Ultra100.html)
+
+The new signature files are independent of P1–P4. Back up the entire `/ext/apps_data/xray2/` directory and previous FAP before updating. To roll back, close the app and restore the earlier FAP. No changes to firmware, USB configuration or other apps are needed.
 
 ## First sweep
 
@@ -37,7 +52,7 @@ The example records readings during motion. The grid is assigned by acquisition 
 
 ## Files and recovery
 
-A completed scan creates a numbered CSV in `/ext/apps_data/xray2/`. Inactivity during a partial scan can save the measured portion. After a write error, check the SD card and use OK to retry. The scanner never overwrites an existing numbered map. Copy the CSV to a computer and open the downloaded **XRay.html** locally. It accepts files from X-Ray 1.x and 2.0, supports English and Turkish, and needs no network. Two alternating configuration files store settings and learned examples. Back up both files before changing devices.
+A completed scan creates a numbered CSV in `/ext/apps_data/xray2/`. Inactivity during a partial scan can save the measured portion. After a write error, check the SD card and use OK to retry. The scanner never overwrites an existing numbered map. Copy the CSV to a computer and open the downloaded **XRay.html** locally. It accepts files from X-Ray 1.x and 2.x, supports English and Turkish, and needs no network. Two alternating configuration files store settings and learned examples. Back up both files before changing devices.
 
 To return to X-Ray 1.x, close X-Ray 2 and launch the original app. No firmware replacement is required.
 
@@ -51,6 +66,9 @@ ufbt
 cd ..
 python3 tests/test_signal.py
 node tests/viewer.test.cjs
+node tests/ultra.test.cjs
+node tests/live.test.cjs
+python3 tests/security.py
 ```
 
 The Python check compiles selected functions from the actual application with host GCC. The viewer check runs the embedded JavaScript using Node's built-in test utilities. Hardware checks are documented separately. No personal scans, profiles or device identifiers are required for development.

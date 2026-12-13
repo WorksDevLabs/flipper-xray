@@ -7,3 +7,16 @@
 *.elf
 *.key
 .env*
+*.pem
+*.p12
+*.pfx
+*.log
+*.pcap*
+*.zip
+*.bak
+*.token
+**/apps_data/
+**/backups/
+**/node_modules/
+!release/*/*.zip
+!release/*/xray2.fap

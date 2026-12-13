@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="tr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>X-Ray 2 Â· WorksDevLabs</title>
+<style>
+:root{color-scheme:dark;--edge:#35454a;--accent:#ff9b56}
+body{margin:4vh auto;padding:0 5%;max-width:880px;background:#101619;color:#f6f7ed;font:16px/1.5 system-ui}
+header,section{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--edge);padding-bottom:20px}strong{letter-spacing:2px;color:var(--accent)}
+button,label{font:600 15px system-ui;border:1px solid var(--edge);background:#1b262a;color:inherit;cursor:pointer;border-radius:8px;padding:10px 14px}
+label{color:#211714;background:var(--accent)}input{position:absolute;width:1px;opacity:0}
+h1{font-size:clamp(27px,5vw,44px);letter-spacing:-1px;margin:18px 0}
+small{font-size:11px;display:block}p,footer{color:#b8cbcf}
+#grid{display:grid;gap:4px;margin:24px 0}#grid button{padding:0;border:0;min-height:38px;font:650 clamp(13px,3vw,26px) system-ui;aspect-ratio:1.25;position:relative}
+#grid button[data-max="true"]{box-shadow:inset 0 0 0 2px white}
+button:focus-visible,label:focus-within{outline:3px solid #5fe9cf;outline-offset:1px}
+#detail{min-height:40px;font-variant-numeric:tabular-nums;color:#fbfcfa}
+#scale{display:block;flex:1;height:9px;border-radius:4px;background:linear-gradient(90deg,#1d3039,#176876,#39b7a2,#ffbd60,#ff5b39)}
+footer{margin:22px 0;padding:18px 0;border-top:1px solid var(--edge);font-size:14px}
+@media(max-width:540px){#grid{gap:2px}#grid button{border-radius:4px;aspect-ratio:auto}small{font-size:9px}}
+#heat{width:100%;height:auto;margin:16px 0}#heat[hidden]{display:none}
+</style>
+<header><strong>X-RAY 2</strong><button id="lang">English</button></header>
+<section><h1 id="title"></h1><label><span id="choose"></span><input id="file" type="file" accept=".csv"></label></section>
+<section><p id="info" aria-live="polite"></p><button id="toggle" hidden></button></section>
+<canvas id="heat" width="800" height="460" hidden></canvas><p id="caption" hidden></p><div id="grid"></div>
+<section><small>0</small><span id="scale"></span><small>100</small></section>
+<p id="detail" aria-live="polite"></p><footer id="foot"></footer>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+let en=false,points=[],fileName='',error=false;
+const T=(tr,eng)=>en?eng:tr;
+function parse(text){
+ const [header,...data]=text.trim().split(/\r?\n/);
+ if(header!=='col,row,score,amplitude,phase,ref_amplitude,ref_phase,noise,gain'||!data.length||data.length>60)throw Error();
+ const seen=new Set();
+ return data.map(line=>{
+  if(!/^\d{1,3}(,\d{1,3}){2}(,\d{1,3}(?:\.(?:00|25|50|75))?){5},(?:2|4|8|16)$/.test(line))throw Error();
+  const v=line.split(',').map(Number),[x,y,s]=v,k=x+10*y;
+  if(!x||x>10||!y||y>6||s>100||v.some(n=>n>255)||seen.has(k))throw Error();
+  seen.add(k);return v;
+ });
+}
+function color(score){
+ const colors=[[29,48,57],[23,104,118],[57,183,162],[255,189,96],[255,91,57]];
+ const i=Math.min(3,Math.floor(score/25)),f=score/25-i;
+ return 'rgb('+colors[i].map((n,k)=>Math.round(n+(colors[i+1][k]-n)*f)).join(',')+')';
+}
+let expanded=false;
+function sampleHeat(data,w,h,x,y){
+ const xi=Math.min(w-2,Math.floor(x)),yi=Math.min(h-2,Math.floor(y));
+ const fx=x-xi,fy=y-yi,k=xi+yi*w;
+ return (1-fy)*((1-fx)*data[k]+fx*data[k+1])+fy*((1-fx)*data[k+w]+fx*data[k+w+1]);
+}
+function heat(){
+ const w=Math.max(...points.map(p=>p[0])),h=Math.max(...points.map(p=>p[1]));
+ const full=points.length===w*h&&['4x3','6x4','8x5','10x6'].includes(w+'x'+h);
+ const plot=el('heat'),btn=el('toggle'),caption=el('caption');
+ btn.hidden=!full;btn.textContent=expanded?T('Tahmini gizle','Hide estimates'):T('Isı haritası','Heat map');
+ plot.hidden=caption.hidden=!full||!expanded;
+ if(plot.hidden)return;
+ caption.textContent=T('Noktalar ölçüldü. Aradaki renkler iki doğrultuda doğrusal ara değer hesabıyla tahmin edildi.','Dots are measured. Colors between dots are bilinear estimates.');
+ const data=Array(w*h);
+ for(const [x,y,s] of points)data[(y-1)*w+x-1]=s;
+ const ctx=plot.getContext('2d'),W=760,H=420;
+ const colors=Array.from({length:101},(_,i)=>color(i));
+ ctx.clearRect(0,0,800,460);
+ for(let y=0;y<H;y+=2)for(let x=0;x<W;x+=2){
+   ctx.fillStyle=colors[Math.round(sampleHeat(data,w,h,x*(w-1)/(W-1),y*(h-1)/(H-1)))];
+   ctx.fillRect(20+x,20+y,2,2);
+ }
+ ctx.font='600 16px system-ui';ctx.textAlign='center';ctx.textBaseline='middle';
+ for(const [x,y,s] of points){
+   const u=20+(x-1)*W/(w-1),v=20+(y-1)*H/(h-1);
+   ctx.beginPath();ctx.arc(u,v,17,0,Math.PI*2);ctx.fillStyle='#101619';ctx.fill();
+   ctx.strokeStyle='#fff';ctx.stroke();ctx.fillStyle='#fff';ctx.fillText(String(s),u,v);
+ }
+}
+el('toggle').onclick=()=>{expanded=!expanded;heat();};
+function render(){
+ heat();
+ document.documentElement.lang=en?'en':'tr';
+ el('title').textContent=T('Alan haritasÄ±','Field map');
+ el('lang').textContent=T('English','TÃ¼rkÃ§e');
+ el('choose').textContent=T('CSV aÃ§','Open CSV');
+ el('foot').textContent=T('HÃ¼creye dokunarak Ã¶lÃ§Ã¼mleri incele. Beyaz Ã§erÃ§eve en yÃ¼ksek pozitif puanÄ± gÃ¶sterir. Her hÃ¼cre gerÃ§ek bir kayÄ±t konumudur. BoÅŸ bÄ±rakÄ±lan bÃ¶lgelerde Ã¶lÃ§Ã¼m yoktur. Puanlar derinlik veya metal tÃ¼rÃ¼ vermez.','Select a cell to inspect its readings. White outlines mark the highest positive score. Each cell corresponds to one recorded position. Gaps are unmeasured. Scores do not indicate depth or metal type.');
+ const grid=el('grid');grid.replaceChildren();el('detail').textContent='';
+ el('info').textContent=error?T('GeÃ§ersiz CSV. Orijinal harita kaydÄ±nÄ± seÃ§.','Invalid CSV. Select an original map file.'):T('Bir mapNNN.csv dosyasÄ± seÃ§. Veriler cihazÄ±nda kalÄ±r.','Choose a mapNNN.csv file. Data stays on this computer.');
+ if(!points.length)return;
+ const width=Math.max(...points.map(p=>p[0])),peak=Math.max(...points.map(p=>p[2]));
+ grid.style.gridTemplateColumns='repeat('+width+',minmax(0,1fr))';
+ el('info').textContent=fileName+' Â· '+points.length+T(' nokta',' points')+' Â· MAX '+peak+'/100';
+ for(const [x,y,s,a,p,ra,rp,n,g] of points){
+   const b=document.createElement('button'),tag=String.fromCharCode(64+y)+x;
+   b.style.gridColumn=x;b.style.gridRow=y;
+   b.style.background=color(s);b.style.color=s>=40?'#081216':'white';
+   b.dataset.max=String(s>0&&s===peak);
+   const h=document.createElement('small');h.textContent=tag;b.append(h,String(s));
+   b.onclick=b.onfocus=()=>el('detail').textContent=tag+' Â· '+T('Genlik ','Amplitude ')+a+' / ref '+ra+' Â· '+T('Faz ','Phase ')+p+' / ref '+rp+' Â· '+T('EÅŸik ','Threshold ')+n+' Â· Ã—'+g;
+   grid.append(b);
+ }
+}
+el('file').onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;expanded=false;
+ try{if(f.size>8192)throw Error();points=parse(await f.text());fileName=f.name;error=false;}
+ catch{points=[];error=true;}
+ render();
+};
+el('lang').onclick=()=>{en=!en;render();};
+render();
+</script></html>
