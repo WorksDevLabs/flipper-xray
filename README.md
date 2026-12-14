@@ -74,3 +74,7 @@ python3 tests/security.py
 The Python check compiles selected functions from the actual application with host GCC. The viewer check runs the embedded JavaScript using Node's built-in test utilities. Hardware checks are documented separately. No personal scans, profiles or device identifiers are required for development.
 
 WorksDevLabs · Independent experimental project for Flipper Zero.
+
+## License
+
+Original WorksDevLabs code and documentation are licensed under the [MIT License](LICENSE). Third-party components retain their own terms; see [third-party license review](docs/THIRD_PARTY_LICENSES.md).
